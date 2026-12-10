@@ -87,7 +87,7 @@ export function seed() {
   if (!get('SELECT 1 FROM users LIMIT 1')) {
     const email = process.env.ADMIN_EMAIL || 'admin@trendlix.local';
     const pw = process.env.ADMIN_PASSWORD || 'ChangeMe!2026';
-    run('INSERT INTO users(email,name,role,password_hash) VALUES(?,?,?,?)', email, 'Administrator', 'super_admin', hashPassword(pw));
+    run('INSERT INTO users(email,name,role,password_hash) VALUES(?,?,?,?)', email.trim().toLowerCase(), process.env.ADMIN_NAME || 'Administrator', 'super_admin', hashPassword(pw));
     console.log(`Seeded super admin: ${email} (change the password after first login)`);
   }
   if (!get('SELECT 1 FROM calendars LIMIT 1')) run("INSERT INTO calendars(name,weekend,holidays,is_default) VALUES('Sun–Thu working week','[5,6]','[]',1)");
