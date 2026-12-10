@@ -51,6 +51,7 @@ function NewMeeting({ onClose, clientId }) {
 
 // ---------------- single meeting ----------------
 export function MeetingView({ id }) {
+  const { config } = useApp();
   const d = useLoad(() => get(`/api/meetings/${id}`), [id]); const [revNo, setRevNo] = useState(null); const [reopen, setReopen] = useState(false);
   useEffect(() => setRevNo(null), [id]);
   if (d.error) return <div className="page"><div className="alert err">{d.error.message}</div></div>; const m = d.data; if (!m) return <div className="page" />;
@@ -61,7 +62,7 @@ export function MeetingView({ id }) {
       <div className="crumbs"><a href="#/meetings">Meeting Minutes</a> / <a href={`#/clients/${m.client.id}`}>{m.client.name}</a>{m.project && <> / <a href={`#/projects/${m.project.id}`}>{m.project.name}</a></>}</div>
       <div className="page-head"><div><h1>{m.title}</h1><div className="row wrap" style={{ marginTop: 8 }}><StateChip s={m.status} />{m.official && <span className="small muted">Official: Rev {m.official.rev_no} · finalized {fmtDT(m.official.finalized_at)} by {m.official.finalized_by_name}</span>}</div></div>
         <div className="row right wrap">
-          {shownRev != null && <><a className="btn" href={`/api/meetings/${m.id}/download?rev=${shownRev}&format=docx`}><Icon n="dl" s={15} /> Word</a><a className="btn" href={`/api/meetings/${m.id}/download?rev=${shownRev}&format=pdf`}><Icon n="dl" s={15} /> PDF</a></>}
+          {shownRev != null && <><a className="btn" href={`/api/meetings/${m.id}/download?rev=${shownRev}&format=docx`}><Icon n="dl" s={15} /> Word</a>{config?.pdf && <a className="btn" href={`/api/meetings/${m.id}/download?rev=${shownRev}&format=pdf`}><Icon n="dl" s={15} /> PDF</a>}</>}
           {m.can_edit && !m.draft && m.official && <button className="btn primary" onClick={() => setReopen(true)}><Icon n="edit" s={15} /> Edit finalized minutes…</button>}
         </div></div>
       {revNo != null && <div className="alert" style={{ marginBottom: 14 }}>You are viewing <b>Rev {revNo}</b> (read-only). <a href="#" onClick={(e) => { e.preventDefault(); setRevNo(null); }}>Back to the {m.draft && m.can_edit ? 'open draft' : 'official version'}</a></div>}

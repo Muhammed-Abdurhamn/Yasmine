@@ -182,10 +182,25 @@ export async function buildDefaultTemplate() {
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
-// ---------- PDF via LibreOffice (serialized: one soffice at a time) ----------
+// ---------- PDF ----------
+// Two engines: LibreOffice on a normal server (exact, free), or ConvertAPI on serverless hosts such as Vercel where LibreOffice cannot run.
+// Set CONVERTAPI_TOKEN to enable the hosted engine. PDF_ENGINE=libreoffice|convertapi forces one.
+export const pdfAvailable = () => !!(process.env.CONVERTAPI_TOKEN || process.env.CONVERTAPI_SECRET) || (!process.env.VERCEL && process.env.PDF_ENGINE !== 'convertapi');
+export async function convertToPdf(buf, ext = 'docx') {
+  const token = process.env.CONVERTAPI_TOKEN || process.env.CONVERTAPI_SECRET;
+  const engine = process.env.PDF_ENGINE || (process.env.VERCEL || token ? 'convertapi' : 'libreoffice');
+  if (engine === 'convertapi') {
+    if (!token) throw Object.assign(new Error('PDF export is not set up on this server. Download the Word/Excel file instead, or ask an admin to add a CONVERTAPI_TOKEN.'), { status: 501 });
+    const r = await fetch(`https://v2.convertapi.com/convert/${ext}/to/pdf`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ Parameters: [{ Name: 'File', FileValue: { Name: `document.${ext}`, Data: Buffer.from(buf).toString('base64') } }, { Name: 'StoreFile', Value: false }] }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.Files?.[0]?.FileData) { console.error('ConvertAPI error', r.status, JSON.stringify(d).slice(0, 300)); throw Object.assign(new Error('The PDF service could not convert this file. Please try again, or download the Word/Excel file.'), { status: 502 }); }
+    return Buffer.from(d.Files[0].FileData, 'base64');
+  }
+  return libreoffice(buf, ext);
+}
 let queue = Promise.resolve();
-export function convertToPdf(buf, ext = 'docx') {
-  const job = queue.then(() => new Promise((resolve, reject) => {
+function libreoffice(buf, ext) {  const job = queue.then(() => new Promise((resolve, reject) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-pdf-')); const src = path.join(dir, `in.${ext}`); fs.writeFileSync(src, buf);
     const bin = process.env.SOFFICE_BIN || 'soffice';
     const child = spawn(bin, ['--headless', `-env:UserInstallation=file://${dir}/profile`, '--convert-to', 'pdf', '--outdir', dir, src], { stdio: 'ignore' });

@@ -6,17 +6,18 @@ import path from 'node:path';
 import JSZip from 'jszip';
 
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-test-'));
+process.env.PGLITE_DIR = process.env.TEST_DATABASE_URL ? '' : 'memory://'; if (process.env.TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
 process.env.ADMIN_EMAIL = 'admin@test.local'; process.env.ADMIN_PASSWORD = 'AdminPassword!1'; process.env.SESSION_SECRET = 'test-secret';
-fs.copyFileSync(path.resolve('data/default-template.xlsx'), path.join(process.cwd(), 'data/default-template.xlsx'));
 
 const { createServer } = await import('../lib/http.js');
-const { seed } = await import('../lib/db.js');
+if (process.env.TEST_DATABASE_URL) { const { default: pg } = await import('pg'); const c = new pg.Client(process.env.TEST_DATABASE_URL); await c.connect(); await c.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public'); await c.end(); }
+const { init, closeDb, serializable } = await import('../lib/db.js');
 const { authenticate } = await import('../routes/core.js');
 await import('../routes/projects.js'); await import('../routes/meetings.js'); await import('../routes/notes.js');
-seed();
+await init();
 let server, base;
-before(async () => { server = createServer({ authenticate }); await new Promise((r) => server.listen(0, r)); base = `http://127.0.0.1:${server.address().port}`; });
-after(() => server.close());
+before(async () => { server = createServer({ authenticate, atomic: serializable }); await new Promise((r) => server.listen(0, r)); base = `http://127.0.0.1:${server.address().port}`; });
+after(async () => { server.close(); await closeDb(); });
 
 class Client {
   constructor() { this.cookie = ''; }

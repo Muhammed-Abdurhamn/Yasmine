@@ -19,7 +19,7 @@ export default function ProjectDetail({ id, tab }) {
       <div className="page-head"><div><h1>{pr.name}{pr.is_template && <span className="chip" style={{ '--c': 'var(--accent)', marginLeft: 10, verticalAlign: 'middle' }}>Template</span>}{pr.archived && <span className="chip" style={{ '--c': 'var(--grey)', marginLeft: 10, verticalAlign: 'middle' }}>Archived</span>}</h1>
         <div className="row wrap" style={{ marginTop: 8 }}><HealthChip h={pr.health} /><StatusChip id={pr.status_id} statuses={app.statuses} /><span className="muted small">Status date {fmt(pr.status_date_effective)}</span></div></div>
         <div className="row right wrap">
-          <a className="btn" href={`/api/projects/${id}/export`}><Icon n="excel" /> Excel</a><a className="btn" href={`/api/projects/${id}/export?format=pdf`}><Icon n="dl" /> PDF</a>
+          <a className="btn" href={`/api/projects/${id}/export`}><Icon n="excel" /> Excel</a>{app.config?.pdf && <a className="btn" href={`/api/projects/${id}/export?format=pdf`}><Icon n="dl" /> PDF</a>}
           {app.isPM && <button className="btn" onClick={() => setModal('dup')}><Icon n="copy" /> Duplicate</button>}
           {edit && <button className="btn" onClick={async () => { await act(() => post(`/api/projects/${id}/archive`, { archived: !pr.archived }), pr.archived ? 'Project restored' : 'Project archived'); reload(); }}>{pr.archived ? 'Restore' : 'Archive'}</button>}</div></div>
       <nav className="tabs" aria-label="Project sections">{tabs.map(([k, l]) => <a key={k} href={`#/projects/${id}/${k}`} className={tab === k ? 'on' : ''}>{l}</a>)}</nav>
@@ -186,12 +186,13 @@ function LinkForm({ p, link, onClose, onDone }) {
 
 // ---------------- Excel ----------------
 function ExcelTab({ p, edit, reload }) {
+  const { config } = useApp();
   const chk = useLoad(() => get(`/api/projects/${p.project.id}/export-check`).catch((e) => ({ error: e.message })), [p.project.id, p.tasks.length]);
   const up = async (file) => { if (!file) return; await act(() => upload(`/api/projects/${p.project.id}/template?name=${encodeURIComponent(file.name)}`, file), 'Template replaced'); reload(); };
   return <div className="grid g2"><div className="card"><div className="card-h"><h2>Export template</h2></div><div className="card-b col small">
     <p style={{ margin: 0 }}>Exports are produced from the original workbook design: sheet names, widths, fonts, colours, merged cells, conditional formatting, formulas and the Gantt grid are preserved; only the project data is filled in.</p>
     <div className="row"><b>In use:</b> {p.excel_template?.name || 'none'}</div>
-    <div className="row wrap"><a className="btn primary" href={`/api/projects/${p.project.id}/export`}><Icon n="dl" /> Download Excel</a><a className="btn" href={`/api/projects/${p.project.id}/export?format=pdf`}>Download PDF</a>{edit && <label className="btn"><input type="file" accept=".xlsx" hidden onChange={(e) => up(e.target.files[0])} /><Icon n="upload" s={15} /> Replace template…</label>}</div></div></div>
+    <div className="row wrap"><a className="btn primary" href={`/api/projects/${p.project.id}/export`}><Icon n="dl" /> Download Excel</a>{config?.pdf && <a className="btn" href={`/api/projects/${p.project.id}/export?format=pdf`}>Download PDF</a>}{edit && <label className="btn"><input type="file" accept=".xlsx" hidden onChange={(e) => up(e.target.files[0])} /><Icon n="upload" s={15} /> Replace template…</label>}</div></div></div>
     <div className="card"><div className="card-h"><h2>Export check</h2></div><div className="card-b col small">{chk.data?.error ? <div className="alert err">{chk.data.error}</div> : chk.data ? <>
       <div>{chk.data.extendedWeeks ? `The Gantt grid will be extended by ${chk.data.extendedWeeks} week(s) to cover this schedule.` : 'The schedule fits the template’s Gantt grid.'}</div>
       {chk.data.warnings.length ? <><b>{chk.data.warnings.length} row(s) use fixed dates instead of formulas:</b><ul style={{ margin: 0, paddingLeft: 18 }}>{chk.data.warnings.slice(0, 8).map((w, i) => <li key={i}>{w}</li>)}</ul></> : <div>All planned dates are written as live formulas.</div>}</> : 'Checking…'}</div></div></div>;

@@ -1,9 +1,10 @@
 // Password hashing (scrypt), signed session cookies, and role checks. No external dependencies.
 import crypto from 'node:crypto';
 
-if (process.env.NODE_ENV === 'production' && String(process.env.SESSION_SECRET || '').length < 32) {
-  console.error('Refusing to start: set SESSION_SECRET to a random value of at least 32 characters (e.g. `openssl rand -hex 32`).'); process.exit(1);
-}
+const WEAK = process.env.NODE_ENV === 'production' && String(process.env.SESSION_SECRET || '').length < 32;
+/** Set when the deployment is missing required configuration; requests answer 503 with this message instead of failing obscurely. */
+export const CONFIG_ERROR = WEAK ? 'Server not configured: set the SESSION_SECRET environment variable to a random value of at least 32 characters, then redeploy.' : null;
+if (WEAK) { console.error(CONFIG_ERROR); if (!process.env.VERCEL) process.exit(1); }
 const SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'); // development fallback: sessions reset on restart
 if (!process.env.SESSION_SECRET) console.warn('SESSION_SECRET not set: using an ephemeral secret (sessions reset on restart)');
 

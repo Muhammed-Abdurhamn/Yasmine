@@ -2,7 +2,7 @@
 
 Internal project-management and client-reporting web app for Trendlix. It covers multiple clients and projects, phases → milestones/tasks, an interactive Gantt chart, a monitoring dashboard, read-only client portal links, Excel import/export that keeps the original workbook design, Meeting Minutes with draft/final/revision history and Word/PDF output, private Notes & To-Dos, and dark and light themes.
 
-**Stack:** React 19 + Vite (client) · Node.js ≥ 22.13 with no web framework (server) · SQLite via the built-in `node:sqlite` · LibreOffice for PDF output.
+**Stack:** React 19 + Vite (client) · Node.js ≥ 22.13 with no web framework (server) · PostgreSQL (Neon in production; PGlite for local development and tests) · LibreOffice for PDF output.
 **Runtime dependencies:** `jszip` (server); `react` and `react-dom` (client).
 
 ---
@@ -67,6 +67,10 @@ They cover: auth, roles and permission boundaries, Excel import/export fidelity,
 | `COOKIE_SECURE` | optional | `false` only for testing over plain HTTP on a local network. |
 
 ## 5. Deploy
+
+**Vercel (current setup): see [docs/VERCEL.md](docs/VERCEL.md).** Postgres on Neon, PDF via ConvertAPI.
+
+Other hosts:
 
 See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**. Short version: one Docker container (`Dockerfile`) with a persistent disk mounted at `/data`, behind HTTPS. A Render blueprint (`render.yaml`) and `docker-compose.yml` are included.
 

@@ -79,13 +79,13 @@ function ChangePassword({ onClose }) {
 
 function Shell({ theme, toggleTheme }) {
   const r = useRoute(); const me = useLoad(() => get('/api/auth/me').then((d) => d.user).catch(() => null), []);
-  const lists = useLoad(() => (me.data ? Promise.all([get('/api/statuses'), get('/api/users/basic'), get('/api/calendars')]) : Promise.resolve(null)), [me.data?.id]);
+  const lists = useLoad(() => (me.data ? Promise.all([get('/api/statuses'), get('/api/users/basic'), get('/api/calendars'), get('/api/config').catch(() => ({ pdf: true }))]) : Promise.resolve(null)), [me.data?.id]);
   const [pal, setPal] = useState(false);
   useEffect(() => { const h = (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setPal(true); } }; window.addEventListener('keydown', h); return () => window.removeEventListener('keydown', h); }, []);
   if (me.loading) return <div className="login" />;
   if (!me.data) return <Login onDone={me.reload} theme={theme} toggleTheme={toggleTheme} />;
-  const [statuses, users, calendars] = lists.data || [[], [], []];
-  const ctx = { user: me.data, statuses, users, calendars, reloadLists: lists.reload, can: (...roles) => roles.includes(me.data.role), isAdmin: me.data.role === 'super_admin', isPM: me.data.role !== 'internal_viewer', theme };
+  const [statuses, users, calendars, config] = lists.data || [[], [], [], { pdf: true, upload_limit_mb: 25 }];
+  const ctx = { user: me.data, statuses, users, calendars, config, reloadLists: lists.reload, can: (...roles) => roles.includes(me.data.role), isAdmin: me.data.role === 'super_admin', isPM: me.data.role !== 'internal_viewer', theme };
   const [sec, a, b] = r.parts; let page;
   if (sec === 'clients') page = a ? <ClientDetail id={a} /> : <Clients />;
   else if (sec === 'projects') page = a ? <ProjectDetail id={a} tab={b || 'overview'} /> : <Projects />;

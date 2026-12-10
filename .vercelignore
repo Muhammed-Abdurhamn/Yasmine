@@ -1,0 +1,7 @@
+.env
+**/node_modules
+client/dist
+server/data/*.db*
+server/data/uploads
+server/data/pgdata
+backups
