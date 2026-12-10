@@ -1,0 +1,33 @@
+// Password hashing (scrypt), signed session cookies, and role checks. No external dependencies.
+import crypto from 'node:crypto';
+
+if (process.env.NODE_ENV === 'production' && String(process.env.SESSION_SECRET || '').length < 32) {
+  console.error('Refusing to start: set SESSION_SECRET to a random value of at least 32 characters (e.g. `openssl rand -hex 32`).'); process.exit(1);
+}
+const SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'); // development fallback: sessions reset on restart
+if (!process.env.SESSION_SECRET) console.warn('SESSION_SECRET not set: using an ephemeral secret (sessions reset on restart)');
+
+export function hashPassword(pw) {
+  const salt = crypto.randomBytes(16); const h = crypto.scryptSync(pw, salt, 64);
+  return `scrypt$${salt.toString('hex')}$${h.toString('hex')}`;
+}
+export function verifyPassword(pw, stored) {
+  const [alg, salt, hash] = String(stored).split('$'); if (alg !== 'scrypt') return false;
+  const h = crypto.scryptSync(pw, Buffer.from(salt, 'hex'), 64);
+  return crypto.timingSafeEqual(h, Buffer.from(hash, 'hex'));
+}
+const b64 = (b) => Buffer.from(b).toString('base64url');
+export function signSession(userId, days = 7) {
+  const body = b64(JSON.stringify({ u: userId, e: Date.now() + days * 864e5 }));
+  return `${body}.${crypto.createHmac('sha256', SECRET).update(body).digest('base64url')}`;
+}
+export function readSession(token) {
+  const [body, sig] = String(token || '').split('.'); if (!body || !sig) return null;
+  const exp = crypto.createHmac('sha256', SECRET).update(body).digest('base64url');
+  if (sig.length !== exp.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(exp))) return null;
+  const p = JSON.parse(Buffer.from(body, 'base64url').toString()); return p.e > Date.now() ? p.u : null;
+}
+// Share-link tokens: 256-bit random, only the SHA-256 hash is stored.
+export const newToken = () => crypto.randomBytes(32).toString('base64url');
+export const hashToken = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+export const ROLES = { admin: 'super_admin', pm: 'project_manager', viewer: 'internal_viewer' };

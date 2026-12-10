@@ -1,0 +1,14 @@
+{
+  "name": "trendlix-server",
+  "version": "1.1.1",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "test": "node --test test/*.test.js",
+    "backup": "node scripts/backup.js"
+  },
+  "dependencies": { "jszip": "^3.10.1" }
+}

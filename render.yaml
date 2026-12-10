@@ -1,0 +1,23 @@
+# Render Blueprint — one web service with a persistent disk (SQLite + uploads must survive deploys).
+services:
+  - type: web
+    name: trendlix-portal
+    runtime: docker
+    plan: starter            # a paid plan is required for persistent disks
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    disk:
+      name: trendlix-data
+      mountPath: /data
+      sizeGB: 5
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: PUBLIC_URL
+        sync: false

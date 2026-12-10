@@ -1,0 +1,10 @@
+# Local or single-server deployment:  cp .env.example .env  (fill it in)  →  docker compose up -d --build
+services:
+  portal:
+    build: .
+    env_file: .env
+    ports: ["3000:3000"]
+    volumes: ["trendlix-data:/data", "./backups:/backups"]
+    restart: unless-stopped
+volumes:
+  trendlix-data:
