@@ -1,4 +1,57 @@
-# Trendlix Project Portal — Handoff notes (v1.1)
+# Trendlix Project Portal — Handoff notes (v1.4)
+
+## v1.4 — client layer, collaboration and work views (14 Dec 2026)
+
+Built from the architecture proposal (Claude Doc *Trendlix Project Portal – architecture proposal*) and Hazem's decisions on it. One database, two environments: everything clients see is published deliberately and never calculated live from internal data.
+
+**Client layer (what the client sees)**
+- **Milestones, deliverables and client actions** — project tab *Milestones & deliverables*. The client sees the department (UI/UX Design, Backend…), never the person or the tasks. Internal tasks are linked to each item (with "counts toward %"), which gives an internal reference %, a forecast date and warnings — never shown to the client.
+- **Client dates** — original commitment, current agreed date, actual completion. Any date can be edited at any time; every change is kept in its history with the reason and who agreed it.
+- **Published progress** — the overall % the client sees is set manually and published; internal progress never changes it. Phases in the portal no longer show live progress or health.
+- **Approval workflow** — Draft → Waiting for approval → Approved (publish now or at a set time) → Published; or Changes requested; older published versions are archived. Approvers: Super Admins and PMs given *Can approve* (User Management); approvers can approve their own updates. Until an update is published the client keeps seeing the last published version.
+- **Client updates screen** — project tab *Client updates*: before → after preview, approve / schedule / request changes / withdraw, "prepare updates for all" unpublished changes, *See what the client sees now*.
+- **Sharing goes through approval** — written updates, files, approval records and meeting minutes marked for the client create a client update; minutes are **off by default** and appear only after *Share with client* is approved (Meetings → Share with client / hide).
+- **Portal** — published milestones with their deliverables, *Needed from you* (client actions), approved minutes, published progress with its date.
+- **Commitments report** — Reports → *Delivery commitments*: original vs agreed vs actual per milestone/deliverable, Early / On time / Late / Overdue / Open, on-time rate, Excel export. PMs and Super Admins only.
+
+**Collaboration (in-app only — no e-mail, no live chat, no calls)**
+- Task comments with replies, @mentions (type @ to pick a person) and edit/delete; checklists; activity history per task and per project.
+- **Notifications** (bell + *Inbox* page): mentions, assignments, comments on your tasks, approval requests and decisions, due tomorrow / overdue, to-dos due today, client dates within 3 days.
+- **Messages**: direct, group and project threads with unread counts; project threads only include people with access to the project.
+- **Multiple assignees**, **task types** (Settings → Task types), **recurring tasks** (daily / weekly / monthly; completing one creates the next with shifted dates, assignees and a fresh checklist).
+
+**Views** (project → Tasks): List · Board (by status or phase, drag to change) · Calendar (due dates or spans, client milestones ◆, drag to reschedule) · Gantt · Timeline (lanes by person / department / phase) · Workload (8 weeks, capacity per week) · Team · Activity. Filters: text, phase, person, type, subtasks.
+
+**Roles**: Super Admin · Project Manager (+ optional approver right) · **Team Member** (works on tasks in projects they belong to or are assigned in; cannot edit the project, delete tasks or see the client layer) · Internal Viewer (read-only) · **Guest** (sees projects they are added to and can comment; never edits).
+
+**Prepared for later**
+- **Background jobs** — `jobs` table queue with retries and de-duplication. Runs every minute in the Node process (`JOBS_DISABLED=1` to turn off), opportunistically from the app's notification check, and from Vercel Cron (`/api/jobs/run`, daily in `vercel.json`; protect with `CRON_SECRET`). Settings → *Jobs & storage* shows the queue.
+- **Storage adapter** — `STORAGE_DRIVER=db` (default, current behaviour) | `disk` (`STORAGE_DIR`) | `s3` (`S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, optional `S3_ENDPOINT` for R2 / MinIO / Spaces). Existing files keep working after switching. `POST /api/uploads/presign` gives direct browser uploads once S3 is configured.
+
+**Dashboard** per the reference: KPI cards, progress donut, health bars, Upcoming Milestones, Recent Projects, Quick Access, *Waiting for your approval* (approvers), My To-Dos with All / Pending / Completed, My Notes as sticky cards.
+
+Schema v4 migrates automatically (existing task owners become assignees, Super Admins become approvers, new client-view switches default on except tasks). Sample data now also loads milestones, deliverables, a client action, a date change with its reason, one published milestone, published progress, task types, a checklist and a comment. **36/36 API tests pass** (8 new: roles, mentions/notifications, assignees/types/recurrence, the full approval → scheduled publish → portal path, minutes sharing, commitments report, messages, jobs/storage). Browser-checked: all new tabs and views, drawer tabs, mention picker, team-member inbox, client portal, reports, settings.
+
+**Next releases (agreed roadmap):** R4 — docs and whiteboards/mind maps; R5 — forms, automations, goals, time tracking. Not started.
+
+
+## v1.3 — round-1 testing feedback (13 Dec 2026)
+
+| # | Comment | What changed |
+|---|---|---|
+| 1 | Timeline / Gantt links did not open | Root cause: a task saved with a start date but no duration had no end date, which crashed the Gantt (“Invalid time value”) and blanked the app. Fixed at the source (a start date alone = a 1-day task; existing rows repaired on upgrade), the Gantt now tolerates missing dates, and every screen has an error boundary. The search result link to tasks (`/plan`) was also broken — fixed. All 94 in-app links crawled with no errors. |
+| 2 | Contact email / phone validation | Inline validation on the client form and a new **Client contact person** on projects (prefilled from the client). Same rules enforced by the API (`server/lib/validate.js`): email name@domain.tld; phone 7–15 digits, optional +, spaces, dashes, brackets. |
+| 3 | Custom fields + everything clickable | ClickUp-style custom fields (14 types: text, long text, number, money, %, date, dropdown, labels, checkbox, email, phone, link, people, rating), workspace-wide (Settings) or per project, shown as columns, edited in the task drawer, optional client visibility. Every task / phase / folder / project / client name now links to its page; tasks open in a side drawer (`#/projects/:id/structure?task=:id`). |
+| 4 | Drag to reorder | Drag-and-drop by a grip handle: tasks (before another task, into a task as a subtask, onto a phase), phases (reorder, into/out of folders), folders. |
+| 5 | View-only links not working | Links are now built from the address the PM is using (the old code used PUBLIC_URL or `http://host`, which breaks when PUBLIC_URL points to a domain that is not connected). Links can be copied again any time (token stored AES-GCM encrypted). Per-link visibility was deny-by-default, so new links looked empty — now the client view is set once per project with sensible defaults. |
+| 6 | Tasks only + folders | Milestone type removed (existing milestones converted to tasks on upgrade). Subtasks (nested) and folders that group phases. |
+| 7 | Owner vs department; client view per project | Departments (Settings → Departments, with an optional client-facing name). Owner is internal only; clients see the department. Client view tab: set once, edit any time, **Preview as client**. |
+| 8 | MoM export | Empty fields are left out of the Word file (an action-item column appears only if filled; empty sections removed). Title = project name (client name for client-level meetings), numbered per project; file name follows. |
+| 9 | Dashboard notes and to-dos | My To-Dos (quick add, tick off) and My Notes widgets. The original screenshot reference was not available — layout to be matched when it is re-shared. |
+| 10 | Progress not updating + test data | Same root cause as #1: undated tasks were excluded from progress. Progress now counts every task, rolls subtasks into parents, excludes cancelled tasks. **Settings → Sample data** loads the Elite Home workbook with folders, subtasks, departments, custom fields, a meeting and to-dos. |
+
+Schema v3 migrates automatically on the first request after deploy. 28/28 API tests pass. The architecture proposal for the brief (two environments, approval workflow, ClickUp roadmap) is a separate document for review — nothing from it is built yet.
+
 
 To continue in a new chat, attach this repository zip, the brief (*Project_Management_Platform.docx*) and *Elite_Home_Project_updated_timeline.xlsx*, then say: "Continue the Trendlix Project Portal — read docs/HANDOFF.md first."
 
@@ -44,4 +97,4 @@ To continue in a new chat, attach this repository zip, the brief (*Project_Manag
 
 ## Future enhancements (out of current scope)
 
-Client hub link · Arabic/RTL layout · e-mail notifications/digests · SSO (Google/Microsoft) · PostgreSQL migration for multi-instance hosting · per-task comments (internal) · resource/capacity view · cached values in exported formulas · TipTap editor. Excluded by the brief: system-wide activity history and project/report snapshots. Meeting Minutes keep their own revision history.
+Client hub link · Arabic/RTL layout · e-mail notifications/digests (web notifications only for now) · SSO (Google/Microsoft) · mind maps, whiteboards and shared docs (R4) · forms, automations, time tracking (R5) · cached values in exported formulas · TipTap editor. Excluded by the brief: system-wide activity history and project/report snapshots. Meeting Minutes keep their own revision history.

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { AppCtx, useRoute, useLoad, Icon, Logo, Toaster, Modal, Field, go, act, useTheme, initials, fmt } from './ui.jsx';
+import { AppCtx, useRoute, useLoad, Icon, Logo, Toaster, Modal, Field, go, act, useTheme, initials, fmt, fmtDT, ErrorBoundary, href, usePoll, ROLE_LABEL } from './ui.jsx';
 import { get, post } from './api.js';
 import Dashboard from './pages/Dashboard.jsx';
 import { Clients, ClientDetail } from './pages/Clients.jsx';
@@ -11,10 +11,12 @@ import Notes from './pages/Notes.jsx';
 import Reports from './pages/Reports.jsx';
 import { Users, Settings } from './pages/Admin.jsx';
 import Portal from './pages/Portal.jsx';
+import { Inbox, NOTIF_ICON } from './pages/Inbox.jsx';
+import Messages from './pages/Messages.jsx';
 
-const NAV = [['dashboard', 'Dashboard', 'dash'], ['clients', 'Clients', 'clients'], ['projects', 'Projects', 'projects'], ['gantt', 'Timeline & Gantt', 'gantt'], ['meetings', 'Meeting Minutes', 'mom'],
+const NAV = [['dashboard', 'Dashboard', 'dash'], ['inbox', 'Inbox', 'inbox'], ['messages', 'Messages', 'msg'], ['clients', 'Clients', 'clients'], ['projects', 'Projects', 'projects'], ['gantt', 'Timeline & Gantt', 'gantt'], ['meetings', 'Meeting Minutes', 'mom'],
   ['notes', 'Notes & To-Dos', 'notes'], ['reports', 'Reports', 'reports'], ['users', 'User Management', 'users', 'super_admin'], ['settings', 'Settings', 'settings', 'super_admin']];
-const ROLE = { super_admin: 'Super Admin', project_manager: 'Project Manager', internal_viewer: 'Internal Viewer' };
+const ROLE = ROLE_LABEL;
 
 function Login({ onDone, theme, toggleTheme }) {
   const [f, setF] = useState({ email: '', password: '' }); const [err, setErr] = useState(''); const [busy, setBusy] = useState(false);
@@ -37,7 +39,7 @@ function Palette({ onClose }) {
   useEffect(() => { if (q.trim().length < 2) { setRes([]); return; } const t = setTimeout(() => get(`/api/search?q=${encodeURIComponent(q.trim())}`).then((r) => { setRes(r.results); setSel(0); }).catch(() => {}), 160); return () => clearTimeout(t); }, [q]);
   const open = (r) => { onClose(); location.hash = r.href.replace(/^#/, ''); };
   const key = (e) => { if (e.key === 'ArrowDown') { e.preventDefault(); setSel((s) => Math.min(res.length - 1, s + 1)); } if (e.key === 'ArrowUp') { e.preventDefault(); setSel((s) => Math.max(0, s - 1)); } if (e.key === 'Enter' && res[sel]) open(res[sel]); if (e.key === 'Escape') onClose(); };
-  const KIND = { client: 'Client', project: 'Project', task: 'Task', milestone: 'Milestone', meeting: 'Meeting', note: 'Note', todo: 'To-do' };
+  const KIND = { client: 'Client', project: 'Project', task: 'Task', meeting: 'Meeting', note: 'Note', todo: 'To-do' };
   return <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}><div className="modal palette" role="dialog" aria-label="Search">
     <div className="row" style={{ paddingLeft: 16 }}><Icon n="search" /><input type="text" autoFocus placeholder="Search projects, clients, tasks, meetings, your notes…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={key} aria-label="Search" /><kbd style={{ marginRight: 14 }}>Esc</kbd></div>
     {(res.length > 0 || q.trim().length >= 2) && <div className="res" role="listbox">{res.map((r, i) => <a key={r.type + r.id} href={r.href} className={i === sel ? 'sel' : ''} onClick={(e) => { e.preventDefault(); open(r); }} onMouseEnter={() => setSel(i)} role="option" aria-selected={i === sel}>
@@ -46,15 +48,19 @@ function Palette({ onClose }) {
   </div></div>;
 }
 
-function Alerts() {
-  const [open, setOpen] = useState(false); const d = useLoad(() => get('/api/dashboard?days=7').catch(() => null), []); const ref = useRef(null);
-  useEffect(() => { if (!open) return; const h = (e) => !ref.current?.contains(e.target) && setOpen(false); document.addEventListener('mousedown', h); return () => document.removeEventListener('mousedown', h); }, [open]);
-  const items = [...(d.data?.attention || []).filter((a) => a.overdue), ...(d.data?.milestones || []), ...(d.data?.deadlines || [])].slice(0, 8);
-  const n = (d.data?.attention || []).filter((a) => a.overdue).length;
-  return <div style={{ position: 'relative' }} ref={ref}><button className="icon-btn" onClick={() => setOpen(!open)} aria-label={`Alerts${n ? `, ${n} overdue` : ''}`} aria-expanded={open}><Icon n="bell" s={19} />{n > 0 && <span className="badge">{n > 99 ? '99+' : n}</span>}</button>
-    {open && <div className="menu" style={{ width: 340 }}><div className="small muted" style={{ padding: '6px 10px' }}>Overdue items and deadlines in the next 7 days</div>
-      {items.map((r) => <a key={r.task_id + (r.overdue ? 'o' : '')} href={`#/projects/${r.project_id}/structure`} onClick={() => setOpen(false)}><span className="dot" style={{ '--c': r.overdue ? 'var(--red)' : r.kind === 'milestone' ? 'var(--purple)' : 'var(--amber)' }} /><span className="ellipsis" style={{ flex: 1 }}><b>{r.task}</b><div className="small muted ellipsis">{r.project} · {r.overdue ? 'overdue since' : 'due'} {fmt(r.planned_end)}</div></span></a>)}
-      {!items.length && <div className="empty small">You’re all caught up.</div>}</div>}</div>;
+// In-app notifications (web only): the bell shows unread notifications; the count is refreshed every minute.
+function Bell({ counts, refresh }) {
+  const [open, setOpen] = useState(false); const [items, setItems] = useState(null); const ref = useRef(null);
+  useEffect(() => { if (!open) return; get('/api/notifications?limit=12').then(setItems).catch(() => setItems([])); const h = (e) => !ref.current?.contains(e.target) && setOpen(false); document.addEventListener('mousedown', h); return () => document.removeEventListener('mousedown', h); }, [open]);
+  const n = counts.unread || 0;
+  const openOne = async (x) => { setOpen(false); if (!x.read_at) { await post(`/api/notifications/${x.id}/read`).catch(() => {}); refresh(); } if (x.href) location.hash = x.href.replace(/^#/, ''); };
+  return <div style={{ position: 'relative' }} ref={ref}><button className="icon-btn" onClick={() => setOpen(!open)} aria-label={`Notifications${n ? `, ${n} unread` : ''}`} aria-expanded={open}><Icon n="bell" s={19} />{n > 0 && <span className="badge">{n > 99 ? '99+' : n}</span>}</button>
+    {open && <div className="menu" style={{ width: 380, padding: 0 }}><div className="row" style={{ padding: '10px 12px', borderBottom: '1px solid var(--line-2)' }}><b>Notifications</b>
+      {n > 0 && <button className="btn ghost sm right" onClick={async () => { await post('/api/notifications/read-all'); refresh(); setItems((items || []).map((x) => ({ ...x, read_at: x.read_at || 'now' }))); }}>Mark all read</button>}</div>
+      <div style={{ maxHeight: 420, overflowY: 'auto' }}>{(items || []).map((x) => <a key={x.id} href={x.href || '#/inbox'} className={'notif' + (x.read_at ? '' : ' unread')} onClick={(e) => { e.preventDefault(); openOne(x); }}>
+        <span style={{ color: 'var(--accent-2)' }}><Icon n={NOTIF_ICON[x.kind] || 'bell'} s={16} /></span><span style={{ flex: 1, minWidth: 0 }}><div className="small" style={{ fontWeight: x.read_at ? 400 : 600 }}>{x.title}</div>{x.body && <div className="small muted ellipsis">{x.body}</div>}<div className="small muted">{fmtDT(x.created_at)}</div></span>{!x.read_at && <span className="dotu" />}</a>)}
+        {items && !items.length && <div className="empty small">You’re all caught up.</div>}</div>
+      <a href="#/inbox" className="small" style={{ display: 'block', padding: '9px 12px', borderTop: '1px solid var(--line-2)', textAlign: 'center' }} onClick={() => setOpen(false)}>Open inbox →</a></div>}</div>;
 }
 
 function UserMenu({ me, onLogout, theme, toggleTheme }) {
@@ -79,20 +85,26 @@ function ChangePassword({ onClose }) {
 
 function Shell({ theme, toggleTheme }) {
   const r = useRoute(); const me = useLoad(() => get('/api/auth/me').then((d) => d.user).catch(() => null), []);
-  const lists = useLoad(() => (me.data ? Promise.all([get('/api/statuses'), get('/api/users/basic'), get('/api/calendars'), get('/api/config').catch(() => ({ pdf: true }))]) : Promise.resolve(null)), [me.data?.id]);
-  const [pal, setPal] = useState(false);
+  const lists = useLoad(() => (me.data ? Promise.all([get('/api/statuses'), get('/api/users/basic'), get('/api/calendars'), get('/api/config').catch(() => ({ pdf: true })), get('/api/departments').catch(() => []), get('/api/task-types').catch(() => [])]) : Promise.resolve(null)), [me.data?.id]);
+  const [pal, setPal] = useState(false); const [counts, setCounts] = useState({ unread: 0, messages: 0 });
+  const refreshCounts = () => get('/api/notifications/count').then(setCounts).catch(() => {});
+  useEffect(() => { if (me.data) refreshCounts(); }, [me.data?.id, r.path]); // eslint-disable-line
+  usePoll(() => me.data && refreshCounts(), 60e3, [me.data?.id]);
   useEffect(() => { const h = (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setPal(true); } }; window.addEventListener('keydown', h); return () => window.removeEventListener('keydown', h); }, []);
   if (me.loading) return <div className="login" />;
   if (!me.data) return <Login onDone={me.reload} theme={theme} toggleTheme={toggleTheme} />;
-  const [statuses, users, calendars, config] = lists.data || [[], [], [], { pdf: true, upload_limit_mb: 25 }];
-  const ctx = { user: me.data, statuses, users, calendars, config, reloadLists: lists.reload, can: (...roles) => roles.includes(me.data.role), isAdmin: me.data.role === 'super_admin', isPM: me.data.role !== 'internal_viewer', theme };
+  const [statuses, users, calendars, config, departments, taskTypes] = lists.data || [[], [], [], { pdf: true, upload_limit_mb: 25 }, [], []];
+  const role = me.data.role; const ctx = { user: me.data, statuses, users, calendars, config, departments, taskTypes, reloadLists: lists.reload, can: (...roles) => roles.includes(role), isAdmin: role === 'super_admin', isPM: role === 'super_admin' || role === 'project_manager',
+    isApprover: role === 'super_admin' || (role === 'project_manager' && !!me.data.can_approve), theme, counts, refreshCounts };
   const [sec, a, b] = r.parts; let page;
   if (sec === 'clients') page = a ? <ClientDetail id={a} /> : <Clients />;
-  else if (sec === 'projects') page = a ? <ProjectDetail id={a} tab={b || 'overview'} /> : <Projects />;
+  else if (sec === 'projects') page = a ? <ProjectDetail id={a} tab={b || 'overview'} query={r.query} /> : <Projects />;
   else if (sec === 'gantt') page = <GanttPage initial={r.query.project} />;
   else if (sec === 'meetings') page = a ? <MeetingView id={a} /> : <Meetings query={r.query} />;
   else if (sec === 'notes') page = <Notes query={r.query} />;
   else if (sec === 'reports') page = <Reports />;
+  else if (sec === 'inbox') page = <Inbox />;
+  else if (sec === 'messages') page = <Messages id={a} query={r.query} />;
   else if (sec === 'users' && ctx.isAdmin) page = <Users />;
   else if (sec === 'settings' && ctx.isAdmin) page = <Settings />;
   else page = <Dashboard />;
@@ -103,19 +115,20 @@ function Shell({ theme, toggleTheme }) {
         <aside className="side">
           <a className="brand" href="#/dashboard" style={{ textDecoration: 'none' }}><div className="brand-mark"><Logo /></div><div><b>Trendlix</b><small>Project Portal</small></div></a>
           <nav className="nav" aria-label="Main">
-            {NAV.filter((n) => !n[3] || n[3] === me.data.role).map(([k, l, i]) => <a key={k} href={`#/${k}`} className={(sec || 'dashboard') === k ? 'on' : ''} aria-current={(sec || 'dashboard') === k ? 'page' : undefined}><Icon n={i} s={18} />{l}</a>)}
+            {NAV.filter((n) => !n[3] || n[3] === me.data.role).map(([k, l, i]) => { const badge = k === 'inbox' ? counts.unread : k === 'messages' ? counts.messages : 0;
+              return <a key={k} href={`#/${k}`} className={(sec || 'dashboard') === k ? 'on' : ''} aria-current={(sec || 'dashboard') === k ? 'page' : undefined}><Icon n={i} s={18} />{l}{badge > 0 && <span className="badge-n">{badge > 99 ? '99+' : badge}</span>}</a>; })}
           </nav>
-          <div className="side-foot">v1.1.1</div>
+          <div className="side-foot">v1.4.0</div>
         </aside>
         <main className="main">
           <header className="topbar">
             <button className="searchbox" onClick={() => setPal(true)} aria-label="Search (Ctrl+K)"><Icon n="search" s={16} /><span style={{ flex: 1, textAlign: 'left' }}>Search across projects, clients…</span><kbd>Ctrl K</kbd></button>
             <div className="row right" style={{ gap: 6 }}>
               <button className="icon-btn" onClick={toggleTheme} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`} title={`${theme === 'dark' ? 'Light' : 'Dark'} mode`}><Icon n={theme === 'dark' ? 'sun' : 'moon'} s={19} /></button>
-              <Alerts /><UserMenu me={me.data} onLogout={logout} theme={theme} toggleTheme={toggleTheme} />
+              <Bell counts={counts} refresh={refreshCounts} /><UserMenu me={me.data} onLogout={logout} theme={theme} toggleTheme={toggleTheme} />
             </div>
           </header>
-          {page}
+          <ErrorBoundary key={r.path}>{page}</ErrorBoundary>
         </main>
       </div>
       {pal && <Palette onClose={() => setPal(false)} />}
@@ -126,6 +139,6 @@ function Shell({ theme, toggleTheme }) {
 
 export default function App() {
   const r = useRoute(); const [theme, toggleTheme] = useTheme();
-  if (r.parts[0] === 'portal') return <><Portal token={r.parts[1]} theme={theme} toggleTheme={toggleTheme} /><Toaster /></>;
+  if (r.parts[0] === 'portal') return <><ErrorBoundary><Portal token={r.parts[1]} theme={theme} toggleTheme={toggleTheme} /></ErrorBoundary><Toaster /></>;
   return <Shell theme={theme} toggleTheme={toggleTheme} />;
 }

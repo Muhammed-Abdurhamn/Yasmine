@@ -1,6 +1,6 @@
 {
   "name": "trendlix-project-portal",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "description": "Trendlix Project Portal — root package used by Vercel (API function deps + client build).",

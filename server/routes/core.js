@@ -2,13 +2,15 @@ import { route, bad, forbidden, notFound, rateLimit, HttpError, UPLOAD_LIMIT } f
 import { pdfAvailable } from '../lib/mom.js';
 import { all, get, run, tx, getSetting, setSetting, json, filterAsync, mapAsync } from '../lib/db.js';
 import { hashPassword, verifyPassword, signSession, readSession } from '../lib/auth.js';
-import { requireRole, computeProject, canView, thresholds } from '../lib/service.js';
+import { requireRole, computeProject, canView, thresholds, isRestricted } from '../lib/service.js';
 import { today, addDays } from '../lib/schedule.js';
+import { email as vEmail, phone as vPhone } from '../lib/validate.js';
 
 const PROD = process.env.NODE_ENV === 'production';
 const SECURE_COOKIE = process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE !== 'false' : PROD; // HTTPS-only cookie in production
 const cookie = (v, maxAge) => `tx_session=${v}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}${SECURE_COOKIE ? '; Secure' : ''}`;
-const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, active: !!u.active });
+const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, active: !!u.active, department_id: u.department_id ?? null, can_approve: u.role === 'super_admin' || !!u.can_approve });
+const ROLE_LIST = ['super_admin', 'project_manager', 'team_member', 'internal_viewer', 'guest'];
 const str = (v, max = 500) => (v == null ? null : String(v).trim().slice(0, max));
 const req = (v, label) => { if (v == null || String(v).trim() === '') throw bad(`${label} is required`); return String(v).trim(); };
 
@@ -40,19 +42,21 @@ route('POST', '/api/auth/password', async (ctx) => {
 
 // ---- users ----
 route('GET', '/api/users', async (ctx) => { requireRole(ctx, 'super_admin'); return (await all('SELECT * FROM users ORDER BY name')).map(publicUser); });
-route('GET', '/api/users/basic', async () => (await all('SELECT id,name,role FROM users WHERE active=1 ORDER BY name')));
+route('GET', '/api/users/basic', async () => (await all('SELECT id,name,role,department_id,can_approve FROM users WHERE active=1 ORDER BY name')));
+const deptOf = async (v) => { if (v == null || v === '') return null; if (!(await get('SELECT 1 FROM departments WHERE id=?', Number(v)))) throw bad('Department not found'); return Number(v); };
 route('POST', '/api/users', async (ctx) => {
   requireRole(ctx, 'super_admin'); const b = ctx.body;
-  if (!['super_admin', 'project_manager', 'internal_viewer'].includes(b.role)) throw bad('Invalid role');
+  if (!ROLE_LIST.includes(b.role)) throw bad('Invalid role');
   if (String(b.password || '').length < 10) throw bad('Password must be at least 10 characters');
-  if ((await get('SELECT 1 FROM users WHERE email=?', req(b.email, 'Email').toLowerCase()))) throw bad('Email already exists');
-  return { id: (await run('INSERT INTO users(email,name,role,password_hash) VALUES(?,?,?,?)', b.email.toLowerCase().trim(), req(b.name, 'Name'), b.role, hashPassword(b.password))).id };
+  const em = vEmail(req(b.email, 'Email'), 'Email'); if ((await get('SELECT 1 FROM users WHERE email=?', em))) throw bad('Email already exists');
+  return { id: (await run('INSERT INTO users(email,name,role,password_hash,department_id,can_approve) VALUES(?,?,?,?,?,?)', em, req(b.name, 'Name'), b.role, hashPassword(b.password), (await deptOf(b.department_id)), b.role === 'super_admin' || (b.role === 'project_manager' && b.can_approve) ? 1 : 0)).id };
 });
 route('PATCH', '/api/users/:id', async (ctx) => {
   requireRole(ctx, 'super_admin'); const id = Number(ctx.params.id); const b = ctx.body; const u = (await get('SELECT * FROM users WHERE id=?', id)); if (!u) throw notFound();
   if (id === ctx.user.id && (b.active === false || (b.role && b.role !== 'super_admin'))) throw bad('You cannot demote or deactivate yourself');
-  if (b.role && !['super_admin', 'project_manager', 'internal_viewer'].includes(b.role)) throw bad('Invalid role');
-  (await run('UPDATE users SET name=?, role=?, active=? WHERE id=?', b.name ?? u.name, b.role ?? u.role, b.active === undefined ? u.active : b.active ? 1 : 0, id));
+  if (b.role && !ROLE_LIST.includes(b.role)) throw bad('Invalid role');
+  const role = b.role ?? u.role; const appr = role === 'super_admin' ? 1 : role === 'project_manager' ? (b.can_approve !== undefined ? (b.can_approve ? 1 : 0) : u.can_approve) : 0;
+  (await run('UPDATE users SET name=?, role=?, active=?, department_id=?, can_approve=? WHERE id=?', b.name ?? u.name, role, b.active === undefined ? u.active : b.active ? 1 : 0, b.department_id !== undefined ? (await deptOf(b.department_id)) : u.department_id, appr, id));
   if (b.password) { if (String(b.password).length < 10) throw bad('Password must be at least 10 characters'); (await run('UPDATE users SET password_hash=? WHERE id=?', hashPassword(b.password), id)); }
   return { ok: true };
 });
@@ -63,7 +67,7 @@ route('GET', '/api/clients', async (ctx) => {
   const q = `%${ctx.query.q || ''}%`; const arch = ctx.query.archived === '1' ? 1 : 0;
   const rows = (await all(`SELECT c.*, (SELECT COUNT(*) FROM projects p WHERE p.client_id=c.id AND p.archived=0 AND p.is_template=0) AS project_count FROM clients c
     WHERE c.archived=? AND (c.name ILIKE ? OR COALESCE(c.code,'') ILIKE ? OR COALESCE(c.contact_name,'') ILIKE ? OR COALESCE(c.industry,'') ILIKE ?) ORDER BY c.name`, arch, q, q, q, q));
-  if (ctx.user.role !== 'internal_viewer') return rows.map(clientRow);
+  if (!isRestricted(ctx.user)) return rows.map(clientRow);
   return (await filterAsync(rows, async (c) => (await all('SELECT p.id FROM projects p JOIN project_members m ON m.project_id=p.id WHERE m.user_id=? AND p.client_id=?', ctx.user.id, c.id)).length)).map(clientRow);
 });
 route('GET', '/api/clients/:id', async (ctx) => {
@@ -71,10 +75,10 @@ route('GET', '/api/clients/:id', async (ctx) => {
   const projects0 = await all('SELECT * FROM projects WHERE client_id=? AND is_template=0 ORDER BY archived, name', c.id); const projects_ = await filterAsync(projects0, async (p) => (await canView(ctx.user, p))); const projects = await mapAsync(projects_, async (p) => {
     const r = (await computeProject(p)).project; return { id: p.id, name: p.name, archived: !!p.archived, status_id: p.status_id, pm_id: p.pm_id, planned_start: p.planned_start, planned_end: p.planned_end, health: r.health, actual_progress: r.actual_progress, planned_progress: r.planned_progress };
   });
-  if (ctx.user.role === 'internal_viewer' && !projects.length) throw notFound();
+  if (isRestricted(ctx.user) && !projects.length) throw notFound();
   return { ...clientRow(c), projects };
 });
-const clientFields = (b) => [req(b.name, 'Client name'), str(b.code, 40), str(b.industry, 120), str(b.contact_name, 120), str(b.contact_email, 200), str(b.contact_phone, 60), str(b.notes, 4000)];
+const clientFields = (b) => [req(b.name, 'Client name'), str(b.code, 40) || null, str(b.industry, 120) || null, str(b.contact_name, 120) || null, vEmail(b.contact_email, 'Contact email'), vPhone(b.contact_phone, 'Contact phone number'), str(b.notes, 4000) || null];
 route('POST', '/api/clients', async (ctx) => { requireRole(ctx, 'super_admin', 'project_manager'); return { id: (await run('INSERT INTO clients(name,code,industry,contact_name,contact_email,contact_phone,notes) VALUES(?,?,?,?,?,?,?)', ...clientFields(ctx.body))).id }; });
 route('PATCH', '/api/clients/:id', async (ctx) => {
   requireRole(ctx, 'super_admin', 'project_manager'); const c = (await get('SELECT * FROM clients WHERE id=?', Number(ctx.params.id))); if (!c) throw notFound();
@@ -86,7 +90,7 @@ route('GET', '/api/statuses', async (ctx) => (await all(`SELECT * FROM statuses 
 const colorOk = (c) => /^#[0-9a-fA-F]{6}$/.test(c || '');
 route('POST', '/api/statuses', async (ctx) => {
   requireRole(ctx, 'super_admin'); const b = ctx.body;
-  if (!['project', 'phase', 'milestone', 'task'].includes(b.scope)) throw bad('Invalid scope'); if (!colorOk(b.color)) throw bad('Colour must be a #RRGGBB value');
+  if (!['project', 'phase', 'task'].includes(b.scope)) throw bad('Invalid scope'); if (!colorOk(b.color)) throw bad('Colour must be a #RRGGBB value');
   if (!['not_started', 'active', 'on_hold', 'done', 'cancelled'].includes(b.category || 'active')) throw bad('Invalid category');
   const max = (await get('SELECT COALESCE(MAX(sort_order),0) m FROM statuses WHERE scope=?', b.scope)).m;
   return { id: (await run('INSERT INTO statuses(scope,name,color,category,sort_order) VALUES(?,?,?,?,?)', b.scope, req(b.name, 'Name'), b.color, b.category || 'active', max + 1)).id };
@@ -116,6 +120,17 @@ route('POST', '/api/calendars', async (ctx) => { requireRole(ctx, 'super_admin',
 route('PATCH', '/api/calendars/:id', async (ctx) => { requireRole(ctx, 'super_admin', 'project_manager'); const c = (await get('SELECT * FROM calendars WHERE id=?', Number(ctx.params.id))); if (!c) throw notFound();
   (await run('UPDATE calendars SET name=?,weekend=?,holidays=? WHERE id=?', ...calBody({ ...c, weekend: json(c.weekend), holidays: json(c.holidays), ...ctx.body }), c.id)); return { ok: true }; });
 
+// ---- departments: who works on a task internally (owner) vs what the client sees (department) ----
+const deptOut = (d) => ({ ...d, active: !!d.active });
+route('GET', '/api/departments', async () => (await all('SELECT d.*, (SELECT COUNT(*) FROM users u WHERE u.department_id=d.id) AS user_count FROM departments d ORDER BY sort_order, name')).map(deptOut));
+route('POST', '/api/departments', async (ctx) => { requireRole(ctx, 'super_admin'); const n = req(ctx.body.name, 'Department name').slice(0, 80); if ((await get('SELECT 1 FROM departments WHERE lower(name)=lower(?)', n))) throw bad('That department already exists');
+  const max = (await get('SELECT COALESCE(MAX(sort_order),0) m FROM departments')).m; return { id: (await run('INSERT INTO departments(name,client_label,sort_order) VALUES(?,?,?)', n, str(ctx.body.client_label, 80) || null, max + 1)).id }; });
+route('PATCH', '/api/departments/:id', async (ctx) => { requireRole(ctx, 'super_admin'); const d = (await get('SELECT * FROM departments WHERE id=?', Number(ctx.params.id))); if (!d) throw notFound(); const b = ctx.body;
+  (await run('UPDATE departments SET name=?, client_label=?, active=? WHERE id=?', req(b.name ?? d.name, 'Department name').slice(0, 80), b.client_label !== undefined ? (str(b.client_label, 80) || null) : d.client_label, b.active === undefined ? d.active : b.active ? 1 : 0, d.id)); return { ok: true }; });
+route('DELETE', '/api/departments/:id', async (ctx) => { requireRole(ctx, 'super_admin'); const d = (await get('SELECT * FROM departments WHERE id=?', Number(ctx.params.id))); if (!d) throw notFound();
+  const n = (await get('SELECT COUNT(*) n FROM tasks WHERE department_id=?', d.id)).n; if (n) throw new HttpError(409, `${n} task(s) use this department. Reassign them first, or switch the department off instead.`);
+  (await run('UPDATE users SET department_id=NULL WHERE department_id=?', d.id)); (await run('DELETE FROM departments WHERE id=?', d.id)); return { ok: true }; });
+
 // ---- settings ----
 route('GET', '/api/settings', async () => ({ thresholds: (await thresholds()) }));
 route('PUT', '/api/settings', async (ctx) => {
@@ -138,11 +153,13 @@ route('GET', '/api/dashboard', async (ctx) => {
   for (const p of projects) {
     const c = (await computeProject(p)); const base = { project_id: p.id, project: p.name, client_id: p.client_id, client: clients.get(p.client_id) };
     rows.push({ ...base, pm_id: p.pm_id, status_id: p.status_id, health: c.project.health, planned_progress: c.project.planned_progress, actual_progress: c.project.actual_progress, planned_end: p.planned_end, delayed_phases: c.phases.filter((x) => x.health === 'delayed').length, at_risk_phases: c.phases.filter((x) => x.health === 'at_risk').length });
+    for (const m of (await all("SELECT id, name, status, agreed_date, committed_date, actual_date, published FROM client_items WHERE project_id=? AND kind='milestone' AND status<>'completed' ORDER BY agreed_date NULLS LAST, id", p.id)))
+      milestones.push({ ...base, item_id: m.id, name: m.name, status: m.status, planned_end: m.agreed_date || m.committed_date, published: !!m.published, overdue: !!((m.agreed_date || m.committed_date) && (m.agreed_date || m.committed_date) < t) });
     for (const task of c.tasks) {
       const open = task.actual_progress < 1 && st.get(task.status_id)?.category !== 'done' && st.get(task.status_id)?.category !== 'cancelled';
-      const item = { ...base, task_id: task.id, task: task.name, kind: task.kind, planned_end: task.planned_end, health: task.health, overdue: task.overdue, progress: task.actual_progress, owner: task.owner_name, responsible_party: task.responsible_party };
+      const item = { ...base, task_id: task.id, task: task.name, kind: 'task', phase_id: task.phase_id, department: task.department_name, planned_end: task.planned_end, health: task.health, overdue: task.overdue, progress: task.actual_progress, owner: task.owner_name, responsible_party: task.responsible_party };
       if (open && (task.health === 'delayed' || task.health === 'at_risk')) attention.push(item);
-      if (open && task.planned_end >= t && task.planned_end <= horizon) (task.kind === 'milestone' ? milestones : deadlines).push(item);
+      if (open && task.planned_end >= t && task.planned_end <= horizon) deadlines.push(item);
     }
   }
   const byStatus = (await all("SELECT * FROM statuses WHERE scope='project' ORDER BY sort_order")).map((s) => ({ id: s.id, name: s.name, color: s.color, count: rows.filter((r) => r.status_id === s.id).length }));
@@ -159,14 +176,14 @@ route('GET', '/api/search', async (ctx) => {
   const term = String(ctx.query.q || '').trim(); if (term.length < 2) return { results: [] }; const l = `%${term}%`; const u = ctx.user; const out = [];
   const visibleProjects = await filterAsync(await all('SELECT p.*, c.name AS client_name FROM projects p JOIN clients c ON c.id=p.client_id WHERE p.is_template=0'), async (p) => (await canView(u, p)));
   const pids = new Set(visibleProjects.map((p) => p.id)); const cids = new Set(visibleProjects.map((p) => p.client_id));
-  (await all('SELECT id,name,industry FROM clients WHERE archived=0 AND (name ILIKE ? OR COALESCE(code,\'\') ILIKE ?) ORDER BY name LIMIT 8', l, l)).filter((c) => u.role !== 'internal_viewer' || cids.has(c.id))
+  (await all('SELECT id,name,industry FROM clients WHERE archived=0 AND (name ILIKE ? OR COALESCE(code,\'\') ILIKE ?) ORDER BY name LIMIT 8', l, l)).filter((c) => !isRestricted(u) || cids.has(c.id))
     .forEach((c) => out.push({ type: 'client', id: c.id, title: c.name, sub: c.industry || 'Client', href: `#/clients/${c.id}` }));
   visibleProjects.filter((p) => p.name.toLowerCase().includes(term.toLowerCase()) || p.client_name.toLowerCase().includes(term.toLowerCase())).slice(0, 8)
     .forEach((p) => out.push({ type: 'project', id: p.id, title: p.name, sub: p.client_name + (p.archived ? ' · archived' : ''), href: `#/projects/${p.id}` }));
   (await all('SELECT t.id, t.name, t.project_id, t.kind FROM tasks t WHERE t.name ILIKE ? LIMIT 40', l)).filter((t) => pids.has(t.project_id)).slice(0, 8)
-    .forEach((t) => out.push({ type: t.kind, id: t.id, title: t.name, sub: visibleProjects.find((p) => p.id === t.project_id).name, href: `#/projects/${t.project_id}/plan` }));
+    .forEach((t) => out.push({ type: 'task', id: t.id, title: t.name, sub: visibleProjects.find((p) => p.id === t.project_id).name, href: `#/projects/${t.project_id}/structure?task=${t.id}` }));
   (await all(`SELECT m.id, m.title, m.meeting_at, m.project_id, m.official_rev_id, c.name AS client FROM meetings m JOIN clients c ON c.id=m.client_id WHERE m.title ILIKE ? OR EXISTS(SELECT 1 FROM meeting_revisions r WHERE r.meeting_id=m.id AND r.content_text ILIKE ?) ORDER BY m.meeting_at DESC LIMIT 30`, l, l))
-    .filter((m) => u.role !== 'internal_viewer' || (m.project_id && pids.has(m.project_id) && m.official_rev_id)).slice(0, 6)
+    .filter((m) => !isRestricted(u) || (m.project_id && pids.has(m.project_id) && m.official_rev_id)).slice(0, 6)
     .forEach((m) => out.push({ type: 'meeting', id: m.id, title: m.title, sub: `${m.client} · ${String(m.meeting_at).slice(0, 10)}`, href: `#/meetings/${m.id}` }));
   (await all('SELECT id,title FROM notes WHERE user_id=? AND (title ILIKE ? OR content_text ILIKE ?) ORDER BY updated_at DESC LIMIT 5', u.id, l, l)).forEach((n) => out.push({ type: 'note', id: n.id, title: n.title, sub: 'Private note', href: `#/notes?open=${n.id}` }));
   (await all('SELECT id,title,due_date FROM todos WHERE user_id=? AND title ILIKE ? ORDER BY done, due_date LIMIT 5', u.id, l)).forEach((t) => out.push({ type: 'todo', id: t.id, title: t.title, sub: t.due_date ? `To-do · due ${t.due_date}` : 'To-do', href: '#/notes?tab=todos' }));

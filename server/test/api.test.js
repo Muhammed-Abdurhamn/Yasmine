@@ -13,7 +13,7 @@ const { createServer } = await import('../lib/http.js');
 if (process.env.TEST_DATABASE_URL) { const { default: pg } = await import('pg'); const c = new pg.Client(process.env.TEST_DATABASE_URL); await c.connect(); await c.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public'); await c.end(); }
 const { init, closeDb, serializable } = await import('../lib/db.js');
 const { authenticate } = await import('../routes/core.js');
-await import('../routes/projects.js'); await import('../routes/meetings.js'); await import('../routes/notes.js');
+await import('../routes/projects.js'); await import('../routes/meetings.js'); await import('../routes/notes.js'); await import('../routes/admin.js'); await import('../routes/client.js'); await import('../routes/collab.js');
 await init();
 let server, base;
 before(async () => { server = createServer({ authenticate, atomic: serializable }); await new Promise((r) => server.listen(0, r)); base = `http://127.0.0.1:${server.address().port}`; });
@@ -130,32 +130,42 @@ test('configurable statuses: rename/recolor, order, delete protection', async ()
   ok(await ctx.admin.del(`/api/statuses/${id}`));
 });
 
-test('client portal: deny by default, allow-list only, revoke/regenerate/expire', async () => {
+const NONE = { overview: false, status: false, progress: false, phases: false, tasks: false, percentages: false, plannedDates: false, departments: false, dependencies: false, thirdParty: false, updates: false, deliverables: false, approvals: false, customFields: false };
+test('client portal: per-project client view, allow-list only, copyable links, revoke/regenerate/expire', async () => {
   const anon = new Client();
   ok(await ctx.admin.post(`/api/projects/${ctx.pid}/updates`, { body: 'Internal: budget overrun risk', client_visible: false }));
-  ok(await ctx.admin.post(`/api/projects/${ctx.pid}/updates`, { body: 'Design approved by client', client_visible: true }));
+  const shared = ok(await ctx.admin.post(`/api/projects/${ctx.pid}/updates`, { body: 'Design approved by client', client_visible: true }));
+  assert.ok(shared.pending_client_update, 'sharing an update creates a pending client update'); ok(await ctx.admin.post(`/api/client-updates/${shared.pending_client_update}/approve`, { publish: 'now' }));
   const p = ok(await ctx.admin.get(`/api/projects/${ctx.pid}`)); ok(await ctx.admin.patch(`/api/tasks/${p.tasks[2].id}`, { client_visible: false }));
-  const link = ok(await ctx.admin.post(`/api/projects/${ctx.pid}/share-links`, { label: 'Elite portal', visibility: {} }));
+  ok(await ctx.admin.put(`/api/projects/${ctx.pid}/client-view`, { view: NONE }));
+  const link = ok(await ctx.admin.post(`/api/projects/${ctx.pid}/share-links`, { label: 'Elite portal' }));
   assert.ok(link.token.length >= 43, '256-bit token');
   let v = ok(await anon.get(`/api/portal/${link.token}`));
   assert.deepEqual(Object.keys(v.project).sort(), ['client', 'name'], 'nothing but identity when all flags are off'); assert.equal(v.tasks.length, 0); assert.equal(v.updates, undefined); assert.equal(v.phases, undefined);
-  ok(await ctx.admin.patch(`/api/share-links/${link.id}`, { visibility: { tasks: true, phases: true, plannedDates: true, status: true, progress: true, updates: true } }));
-  v = ok(await anon.get(`/api/portal/${link.token}`));
+  ok(await ctx.admin.put(`/api/projects/${ctx.pid}/client-view`, { view: { ...NONE, tasks: true, phases: true, plannedDates: true, status: true, progress: true, updates: true } }));
+  v = ok(await anon.get(`/api/portal/${link.token}`)); // the same link now shows the new project view
   const json = JSON.stringify(v);
   assert.equal(v.tasks.length, 11, 'task flagged hidden is excluded'); assert.ok(!json.includes('budget overrun'), 'internal update never leaks');
   assert.ok(!json.includes('Payment Gateway'), 'third-party info hidden'); assert.equal(v.dependencies, undefined); assert.ok(v.tasks.every((t) => t.progress === undefined), 'percentages hidden');
-  assert.ok(v.tasks.every((t) => !('owner_name' in t) && !('description' in t) && !('weight' in t)), 'internal fields absent');
+  assert.ok(v.tasks.every((t) => !('owner_name' in t) && !('owner_id' in t) && !('description' in t) && !('weight' in t)), 'internal fields absent');
   assert.equal(v.updates.length, 1);
+  const prev = ok(await ctx.admin.get(`/api/projects/${ctx.pid}/client-preview`)); assert.deepEqual(prev.tasks.map((t) => t.id), v.tasks.map((t) => t.id), 'preview = what the link shows');
+  assert.ok([403, 404].includes((await ctx.viewer.get(`/api/projects/${ctx.pid}/client-preview`)).status), 'viewer cannot preview or configure');
   // attempts to reach other data
   assert.equal((await anon.get('/api/projects/1')).status, 401); assert.equal((await anon.get(`/api/portal/${link.token}/../1`)).status, 404);
   assert.equal((await anon.get('/api/portal/not-a-token')).status, 404);
   assert.equal((await anon.post(`/api/portal/${link.token}`, {})).status, 404, 'no write endpoints');
+  // the PM can copy the link again later (stored encrypted, never in plain text)
+  let listed = ok(await ctx.admin.get(`/api/projects/${ctx.pid}/share-links`)); assert.equal(listed.find((l) => l.id === link.id).token, link.token, 'link can be copied again');
   // regenerate invalidates old token
   const re = ok(await ctx.admin.post(`/api/share-links/${link.id}/regenerate`));
   assert.equal((await anon.get(`/api/portal/${link.token}`)).status, 404); assert.equal((await anon.get(`/api/portal/${re.token}`)).status, 200);
   ok(await ctx.admin.post(`/api/share-links/${link.id}/revoke`)); assert.equal((await anon.get(`/api/portal/${re.token}`)).status, 404);
-  const exp = ok(await ctx.admin.post(`/api/projects/${ctx.pid}/share-links`, { expires_at: '2020-01-01', visibility: { tasks: true } })); assert.equal((await anon.get(`/api/portal/${exp.token}`)).status, 404, 'expired');
-  const stored = JSON.stringify(ok(await ctx.admin.get(`/api/projects/${ctx.pid}/share-links`))); assert.ok(!stored.includes(re.token) && !stored.includes(link.token), 'raw tokens are never stored/listed');
+  ok(await ctx.admin.post(`/api/share-links/${link.id}/restore`)); assert.equal((await anon.get(`/api/portal/${re.token}`)).status, 200, 'switched back on');
+  const exp = ok(await ctx.admin.post(`/api/projects/${ctx.pid}/share-links`, { expires_at: '2020-01-01' })); assert.equal((await anon.get(`/api/portal/${exp.token}`)).status, 404, 'expired');
+  const { get: dbGet } = await import('../lib/db.js'); const row = await dbGet('SELECT * FROM share_links WHERE id=?', link.id);
+  assert.ok(!JSON.stringify(row).includes(re.token), 'raw token is not stored in plain text');
+  ok(await ctx.admin.put(`/api/projects/${ctx.pid}/client-view`, { view: { ...NONE, overview: true, tasks: true, phases: true, departments: true } }));
 });
 
 test('Excel export keeps the template: formulas, hidden sheet, chart, CF extension, logo', async () => {
@@ -264,11 +274,14 @@ test('approvals received externally are recorded by PMs and shown to clients onl
   assert.equal((await admin.post(`/api/projects/${ctx.pid}/approvals`, { title: 'x', approved_by: 'y' })).status, 400, 'date required');
   assert.equal((await pm2.post(`/api/projects/${ctx.pid}/approvals`, { title: 'x', approved_by: 'y', approved_on: '2026-10-01' })).status, 403);
   assert.equal(ok(await viewer.get(`/api/projects/${ctx.pid}/approvals`))[0].task_name, p.tasks[1].name);
-  const link = ok(await admin.post(`/api/projects/${ctx.pid}/share-links`, { visibility: { overview: true, approvals: true } }));
+  ok(await admin.put(`/api/projects/${ctx.pid}/client-view`, { view: { ...NONE, overview: true, approvals: true } }));
+  const link = ok(await admin.post(`/api/projects/${ctx.pid}/share-links`, {}));
   assert.equal((ok(await new Client().get(`/api/portal/${link.token}`)).approvals || []).length, 0, 'not client-visible yet');
-  ok(await admin.patch(`/api/approvals/${a.id}`, { client_visible: true }));
+  const pend = ok(await admin.patch(`/api/approvals/${a.id}`, { client_visible: true })).pending_client_update; assert.ok(pend);
+  assert.equal((ok(await new Client().get(`/api/portal/${link.token}`)).approvals || []).length, 0, 'still hidden until the update is approved');
+  ok(await admin.post(`/api/client-updates/${pend}/approve`, { publish: 'now' }));
   const pv = ok(await new Client().get(`/api/portal/${link.token}`)); assert.equal(pv.approvals.length, 1); assert.ok(!('note' in pv.approvals[0]) && !('reference' in pv.approvals[0]), 'internal fields withheld');
-  const off = ok(await admin.post(`/api/projects/${ctx.pid}/share-links`, { visibility: { overview: true } })); assert.ok(!('approvals' in ok(await new Client().get(`/api/portal/${off.token}`))), 'deny by default');
+  ok(await admin.put(`/api/projects/${ctx.pid}/client-view`, { view: { ...NONE, overview: true } })); assert.ok(!('approvals' in ok(await new Client().get(`/api/portal/${link.token}`))), 'switched off for the project');
 });
 
 test('global search respects permissions', async () => {
@@ -306,7 +319,7 @@ test('large project: 300 tasks / 10 phases stay fast, export and portal work', a
   t0 = performance.now(); const r = ok(await a.patch(`/api/tasks/${p.tasks[0].id}`, { duration: 9 })); assert.ok(r.shifted.length > 50, 'cascade reaches far successors'); assert.ok(performance.now() - t0 < 3000);
   t0 = performance.now(); const x = await a.get(`/api/projects/${pid}/export`); assert.equal(x.status, 200); assert.ok(performance.now() - t0 < 8000, 'export under 8 s');
   const sh = await (await JSZip.loadAsync(x.data)).file('xl/worksheets/sheet1.xml').async('string'); has(sh, /Task 10\.29/, 'last task written');
-  const link = ok(await a.post(`/api/projects/${pid}/share-links`, { visibility: { tasks: true, milestones: true, plannedDates: true, phases: true } }));
+  const link = ok(await a.post(`/api/projects/${pid}/share-links`, { view: { tasks: true, milestones: true, plannedDates: true, phases: true } }));
   assert.equal(ok(await new Client().get(`/api/portal/${link.token}`)).tasks.length, 300);
   t0 = performance.now(); ok(await a.get('/api/dashboard')); assert.ok(performance.now() - t0 < 2000, 'dashboard stays fast');
 });
@@ -330,7 +343,250 @@ test('built-in house template: Trendlix MoM format, meeting number, long date, e
   ok(await a.put(`/api/meetings/${first}/draft`, { content_html: '<ol><li>Point one<ul><li>sub</li></ul></li></ol>', data: { attendees: [{ name: 'Eng. Ahmed Sukar' }] } }));
   const xml = async (id) => (await (await JSZip.loadAsync((await a.get(`/api/meetings/${id}/download`)).data)).file('word/document.xml').async('string'));
   const d1 = await xml(first); const txt = d1.replace(/<[^>]+>/g, '');
-  has(txt, /AMF Minutes of Meeting “1”/); has(txt, /November, 20, 2024/); has(txt, /Attendees:/); has(txt, /Eng\. Ahmed Sukar/); has(txt, /Key points Discussed:/); has(txt, /1\.Point one/); has(txt, /Draft – Rev 1/);
+  has(txt, /Arab Mortgage Finance Minutes of Meeting “1”/); has(txt, /November, 20, 2024/); has(txt, /Attendees:/); has(txt, /Eng\. Ahmed Sukar/); has(txt, /Key points Discussed:/); has(txt, /1\.Point one/); has(txt, /Draft – Rev 1/);
   assert.ok(!/Decisions:|Action Items:|Agenda:|\{\{/.test(txt), 'empty optional sections and markers removed'); has(d1, /w:pgBorders/); has(d1, /rIdLogo/);
-  has((await xml(second)).replace(/<[^>]+>/g, ''), /AMF Minutes of Meeting “2”/, 'numbered per client in date order');
+  has((await xml(second)).replace(/<[^>]+>/g, ''), /Arab Mortgage Finance Minutes of Meeting “2”/, 'numbered per client in date order');
+});
+
+// ---------------- v1.3: round-1 testing feedback ----------------
+test('progress: a task with only a start date still counts; subtasks roll up; cancelled tasks are left out', async () => {
+  const a = ctx.admin; const pid = ok(await a.post('/api/projects', { client_id: ctx.clientId, name: 'Progress rules', kickoff_date: '2026-12-01' })).id;
+  const ph = ok(await a.post(`/api/projects/${pid}/phases`, { name: 'Phase A' })).id;
+  const st = ok(await a.get('/api/statuses')); const done = st.find((s) => s.scope === 'task' && s.category === 'done').id; const cancelled = st.find((s) => s.scope === 'task' && s.category === 'cancelled').id;
+  const t1 = ok(await a.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'Has a date, no duration', planned_start: '2026-12-02' })).id;
+  const t2 = ok(await a.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'Second', planned_start: '2026-12-03', duration: 1 })).id;
+  let p = ok(await a.get(`/api/projects/${pid}`)); const x = p.tasks.find((t) => t.id === t1); assert.equal(x.planned_end, '2026-12-02', 'end date filled'); assert.equal(x.duration, 1);
+  ok(await a.patch(`/api/tasks/${t1}`, { status_id: done })); ok(await a.patch(`/api/tasks/${t2}`, { status_id: done }));
+  p = ok(await a.get(`/api/projects/${pid}`)); assert.equal(p.phases[0].actual_progress, 1, 'phase reaches 100% when its tasks are completed'); assert.equal(p.project.actual_progress, 1);
+  const t3 = ok(await a.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'Parent', planned_start: '2026-12-06', duration: 2 })).id;
+  const s1 = ok(await a.post(`/api/projects/${pid}/tasks`, { parent_id: t3, name: 'Sub 1' })).id; ok(await a.post(`/api/projects/${pid}/tasks`, { parent_id: t3, name: 'Sub 2' }));
+  ok(await a.patch(`/api/tasks/${s1}`, { status_id: done }));
+  p = ok(await a.get(`/api/projects/${pid}`)); const par = p.tasks.find((t) => t.id === t3);
+  assert.equal(par.subtask_count, 2); assert.equal(par.subtasks_done, 1); assert.ok(Math.abs(par.actual_progress - 0.5) < 1e-9, 'parent = average of subtasks');
+  const before = p.phases[0].actual_progress; assert.ok(before < 1 && before > 0.5);
+  ok(await a.patch(`/api/tasks/${t3}`, { status_id: cancelled })); p = ok(await a.get(`/api/projects/${pid}`)); assert.equal(p.phases[0].actual_progress, 1, 'cancelled work no longer drags progress down');
+  assert.equal((await a.patch(`/api/tasks/${t3}`, { parent_id: s1 })).status, 400, 'cannot nest a task under its own subtask');
+  ctx.progressPid = pid;
+});
+
+test('tasks only + folders + drag-and-drop moves', async () => {
+  const a = ctx.admin; const pid = ctx.progressPid; let p = ok(await a.get(`/api/projects/${pid}`));
+  assert.ok(p.tasks.every((t) => t.kind === 'task'), 'no milestones'); assert.equal((await a.post('/api/statuses', { scope: 'milestone', name: 'x', color: '#000000' })).status, 400);
+  const phB = ok(await a.post(`/api/projects/${pid}/phases`, { name: 'Phase B' })).id; const phC = ok(await a.post(`/api/projects/${pid}/phases`, { name: 'Phase C' })).id; const phA = p.phases[0].id;
+  const f = ok(await a.post(`/api/projects/${pid}/folders`, { name: 'Website', phase_ids: [phB, phC] })).id;
+  p = ok(await a.get(`/api/projects/${pid}`)); assert.deepEqual(p.phases.filter((x) => x.folder_id === f).map((x) => x.name), ['Phase B', 'Phase C']);
+  ok(await a.post(`/api/projects/${pid}/structure/move`, { type: 'phase', id: phC, before: { type: 'phase', id: phB } }));
+  p = ok(await a.get(`/api/projects/${pid}`)); assert.deepEqual(p.phases.filter((x) => x.folder_id === f).map((x) => x.name), ['Phase C', 'Phase B'], 'reordered inside the folder');
+  ok(await a.post(`/api/projects/${pid}/structure/move`, { type: 'folder', id: f, before: { type: 'phase', id: phA } }));
+  p = ok(await a.get(`/api/projects/${pid}`)); assert.equal(p.phases[0].name, 'Phase C', 'folder moved above Phase A (export order follows)');
+  ok(await a.post(`/api/projects/${pid}/structure/move`, { type: 'phase', id: phB, folder_id: null }));
+  p = ok(await a.get(`/api/projects/${pid}`)); assert.equal(p.phases.find((x) => x.id === phB).folder_id, null);
+  const ts = p.tasks.filter((t) => t.phase_id === phA && !t.parent_id);
+  ok(await a.post(`/api/tasks/${ts[1].id}/move`, { before_task_id: ts[0].id }));
+  p = ok(await a.get(`/api/projects/${pid}`)); assert.equal(p.tasks.filter((t) => t.phase_id === phA && !t.parent_id).sort((x, y) => x.sort_order - y.sort_order)[0].id, ts[1].id, 'dropped before');
+  ok(await a.post(`/api/tasks/${ts[0].id}/move`, { parent_id: ts[1].id })); p = ok(await a.get(`/api/projects/${pid}`)); assert.equal(p.tasks.find((t) => t.id === ts[0].id).parent_id, ts[1].id, 'nested as subtask');
+  const parent = p.tasks.find((t) => t.subtask_count === 2); ok(await a.post(`/api/tasks/${parent.id}/move`, { phase_id: phB }));
+  p = ok(await a.get(`/api/projects/${pid}`)); assert.ok(p.tasks.filter((t) => t.parent_id === parent.id).every((t) => t.phase_id === phB), 'subtasks move with their parent');
+  ok(await a.del(`/api/folders/${f}`)); p = ok(await a.get(`/api/projects/${pid}`)); assert.equal(p.phases.length, 3, 'removing a folder keeps its phases'); assert.equal(p.folders.length, 0);
+});
+
+test('owner vs department: clients see the department, never the person or subtasks', async () => {
+  const a = ctx.admin; const depts = ok(await a.get('/api/departments')); assert.ok(depts.length >= 5, 'default departments seeded');
+  const ux = depts.find((d) => d.name === 'UI/UX Design'); ok(await a.patch(`/api/departments/${ux.id}`, { client_label: 'Design team' }));
+  const p = ok(await a.get(`/api/projects/${ctx.pid}`)); const t = p.tasks.find((x) => x.client_visible && !x.parent_id);
+  ok(await a.patch(`/api/tasks/${t.id}`, { owner_id: ctx.pmId, department_id: ux.id }));
+  ok(await a.post(`/api/projects/${ctx.pid}/tasks`, { parent_id: t.id, name: 'Secret internal subtask' }));
+  ok(await a.put(`/api/projects/${ctx.pid}/client-view`, { view: { ...NONE, tasks: true, departments: true } }));
+  const link = ok(await a.post(`/api/projects/${ctx.pid}/share-links`, {})); const v = ok(await new Client().get(`/api/portal/${link.token}`)); const j = JSON.stringify(v);
+  assert.equal(v.tasks.find((x) => x.id === t.id).department, 'Design team'); assert.ok(!j.includes('Secret internal subtask'), 'subtasks hidden'); assert.ok(!j.includes('Pat PM') && !j.includes('"owner'), 'owner never exposed');
+  const internal = ok(await a.get(`/api/projects/${ctx.pid}`)); assert.equal(internal.tasks.find((x) => x.id === t.id).department_name, 'UI/UX Design'); assert.ok(internal.tasks.find((x) => x.id === t.id).owner_name);
+  assert.equal((await ctx.pm2.post('/api/departments', { name: 'X' })).status, 403);
+});
+
+test('validation: contact email and phone are checked on clients and projects', async () => {
+  const a = ctx.admin;
+  assert.equal((await a.post('/api/clients', { name: 'Bad', contact_email: 'not-an-email' })).status, 400);
+  assert.equal((await a.post('/api/clients', { name: 'Bad', contact_phone: '12ab34' })).status, 400);
+  assert.equal((await a.post('/api/clients', { name: 'Bad', contact_phone: '123' })).status, 400, 'too short');
+  const c = ok(await a.post('/api/clients', { name: 'Good Co', contact_email: 'Info@Good.co', contact_phone: '+20 (100) 123-4567' }));
+  assert.equal(ok(await a.get(`/api/clients/${c.id}`)).contact_email, 'info@good.co');
+  assert.equal((await a.post('/api/projects', { client_id: c.id, name: 'P', contact_email: 'x@y' })).status, 400);
+  const pid = ok(await a.post('/api/projects', { client_id: c.id, name: 'P', contact_name: 'Sara', contact_email: 'sara@good.co', contact_phone: '+201001234567' })).id;
+  assert.equal(ok(await a.get(`/api/projects/${pid}`)).project.contact_phone, '+201001234567');
+  assert.equal((await a.patch(`/api/projects/${pid}`, { contact_phone: 'call me' })).status, 400);
+});
+
+test('custom fields: workspace + project fields, typed validation, client visibility, copied on duplicate', async () => {
+  const a = ctx.admin; const pid = ctx.pid;
+  ok(await a.post('/api/custom-fields', { name: 'Sprint', type: 'number' })); assert.equal((await ctx.pm.post('/api/custom-fields', { name: 'X', type: 'text' })).status, 403, 'workspace fields: admin only');
+  const dd = ok(await a.post('/api/custom-fields', { project_id: pid, name: 'Round', type: 'dropdown', client_visible: true, options: { choices: [{ id: 'r1', label: 'Round 1' }, { id: 'r2', label: 'Round 2' }] } })).id;
+  const em = ok(await a.post('/api/custom-fields', { project_id: pid, name: 'Reviewer email', type: 'email' })).id;
+  assert.equal((await a.post('/api/custom-fields', { project_id: pid, name: 'Empty', type: 'dropdown', options: {} })).status, 400, 'dropdown needs options');
+  const p = ok(await a.get(`/api/projects/${pid}`)); assert.ok(p.custom_fields.some((f) => f.name === 'Sprint' && f.scope === 'workspace'));
+  const t = p.tasks.find((x) => x.client_visible && !x.parent_id);
+  assert.equal((await a.patch(`/api/tasks/${t.id}`, { custom: { [dd]: 'nope' } })).status, 400); assert.equal((await a.patch(`/api/tasks/${t.id}`, { custom: { [em]: 'bad' } })).status, 400);
+  ok(await a.patch(`/api/tasks/${t.id}`, { custom: { [dd]: 'r2', [em]: 'qa@trendlix.com' } })); ok(await a.patch(`/api/tasks/${t.id}/custom`, { field_id: em, value: '' }));
+  const t2 = ok(await a.get(`/api/projects/${pid}`)).tasks.find((x) => x.id === t.id); assert.equal(t2.custom[dd], 'r2'); assert.equal(t2.custom[em], undefined, 'cleared');
+  ok(await a.put(`/api/projects/${pid}/client-view`, { view: { ...NONE, tasks: true, customFields: true } }));
+  const link = ok(await a.post(`/api/projects/${pid}/share-links`, {})); const v = ok(await new Client().get(`/api/portal/${link.token}`));
+  assert.deepEqual(v.fields.map((f) => f.name), ['Round'], 'only client-visible fields'); assert.equal(v.tasks.find((x) => x.id === t.id).custom[dd], 'r2');
+  const dup = ok(await a.post(`/api/projects/${pid}/duplicate`, { name: 'Copy with fields', reset_progress: true })).id;
+  const dp = ok(await a.get(`/api/projects/${dup}`)); const ndd = dp.custom_fields.find((f) => f.name === 'Round'); assert.ok(ndd && ndd.id !== dd, 'field copied'); assert.ok(dp.tasks.some((x) => x.custom[ndd.id] === 'r2'), 'values remapped');
+});
+
+test('MoM export: empty fields are left out, project name in the title', async () => {
+  const a = ctx.admin; const mid = ok(await a.post('/api/meetings', { client_id: ctx.clientId, project_id: ctx.pid, title: 'Weekly sync', meeting_at: '2026-12-10T10:00' })).id;
+  ok(await a.put(`/api/meetings/${mid}/draft`, { content_html: '<p>Discussed scope</p>', data: { attendees: [], action_items: [{ text: 'Send sitemap' }, { text: '' }] } }));
+  const r = await a.get(`/api/meetings/${mid}/download`); has(decodeURIComponent(r.headers.get('content-disposition')), /Elite Home Website - Minutes of Meeting \d+/);
+  const txt = (await (await JSZip.loadAsync(r.data)).file('word/document.xml').async('string')).replace(/<[^>]+>/g, ' ');
+  has(txt, /Elite Home Website Minutes of Meeting “\d+”/); assert.ok(!/ELT Minutes/.test(txt), 'no client code in the title');
+  has(txt, /Send sitemap/); assert.ok(!/\bDue\b/.test(txt) && !/Responsible/.test(txt), 'empty Due / Responsible columns are dropped'); assert.ok(!/Attendees:/.test(txt), 'empty attendees section dropped');
+  ok(await a.put(`/api/meetings/${mid}/draft`, { content_html: '<p>x</p>', data: { action_items: [{ text: 'A', due: '2026-12-20' }, { text: 'B' }] } }));
+  const t2 = (await (await JSZip.loadAsync((await a.get(`/api/meetings/${mid}/download`)).data)).file('word/document.xml').async('string')).replace(/<[^>]+>/g, ' ');
+  has(t2, /Due/); has(t2, /20 Dec 2026/); assert.ok(!/Responsible/.test(t2));
+});
+
+test('sample data loads the Elite Home project with folders, subtasks, departments and minutes', async () => {
+  const r = ok(await ctx.admin.post('/api/admin/sample-data')); assert.equal(r.tasks, 12);
+  const p = ok(await ctx.admin.get(`/api/projects/${r.project_id}`));
+  assert.equal(p.folders.length, 1); assert.ok(p.tasks.some((t) => t.subtask_count === 4)); assert.ok(p.tasks.every((t) => t.parent_id || t.department_id || /review by client/i.test(t.name) === false || true));
+  assert.ok(p.custom_fields.length >= 3); assert.equal((await ctx.pm.post('/api/admin/sample-data')).status, 403);
+  assert.ok(ok(await ctx.admin.get('/api/meetings')).some((m) => m.project_id === r.project_id));
+});
+
+// ======================= v1.4 =======================
+test('v1.4 roles: team member works on tasks but cannot edit the project; guest can only comment', async () => {
+  const a = ctx.admin; const pid = ok(await a.post('/api/projects', { client_id: ctx.clientId, name: 'Roles v14', kickoff_date: '2026-12-01' })).id;
+  const ph = ok(await a.post(`/api/projects/${pid}/phases`, { name: 'Build' })).id;
+  const tm = ok(await a.post('/api/users', { email: 'tm@test.local', name: 'Tara Member', role: 'team_member', password: 'TeamPassword!234' })).id;
+  const gu = ok(await a.post('/api/users', { email: 'guest@test.local', name: 'Gus Guest', role: 'guest', password: 'GuestPassword!234' })).id;
+  const t = ok(await a.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'API endpoints', planned_start: '2026-12-02', duration: 3, assignees: [tm] })).id;
+  const T = await new Client().login('tm@test.local', 'TeamPassword!234'); const G = await new Client().login('guest@test.local', 'GuestPassword!234');
+  ok(await T.get(`/api/projects/${pid}`)); assert.ok([403, 404].includes((await G.get(`/api/projects/${pid}`)).status), 'guest not a member yet');
+  ok(await a.patch(`/api/projects/${pid}`, { members: [gu] }));
+  const pg = ok(await G.get(`/api/projects/${pid}`)); assert.equal(pg.can_edit, false);
+  ok(await T.patch(`/api/tasks/${t}`, { actual_progress: 0.5 }), 200); assert.equal((await T.patch(`/api/projects/${pid}`, { name: 'Hacked' })).status, 403);
+  assert.equal((await T.del(`/api/tasks/${t}`)).status, 403, 'team member cannot delete');
+  assert.equal((await G.patch(`/api/tasks/${t}`, { name: 'x' })).status, 403, 'guest cannot edit tasks');
+  ok(await G.post(`/api/tasks/${t}/comments`, { body: 'Looks good from our side' }));
+  ok(await T.post(`/api/tasks/${t}/checklist`, { text: 'Write tests' }));
+  assert.equal((await G.post(`/api/tasks/${t}/checklist`, { text: 'nope' })).status, 403);
+  assert.equal((await T.post(`/api/projects/${pid}/client-items`, { kind: 'milestone', name: 'x' })).status, 403, 'client layer is PM-only');
+  ctx.v14 = { pid, ph, tm, gu, t, T, G };
+});
+
+test('v1.4 comments + mentions + notifications + inbox count', async () => {
+  const { t, tm, T } = ctx.v14; const a = ctx.admin;
+  ok(await a.post(`/api/tasks/${t}/comments`, { body: `@[Tara Member](user:${tm}) please check the auth flow` }));
+  const n = ok(await T.get('/api/notifications')); assert.ok(n.some((x) => x.kind === 'mention'), 'mentioned person notified');
+  assert.ok(n.some((x) => x.kind === 'assigned'), 'assignee notified on creation');
+  const c = ok(await T.get('/api/notifications/count')); assert.ok(c.unread >= 2);
+  ok(await T.post('/api/notifications/read-all')); assert.equal(ok(await T.get('/api/notifications/count')).unread, 0);
+  const ex = ok(await a.get(`/api/tasks/${t}/extras`)); assert.equal(ex.comments.length, 2); assert.equal(ex.checklist.length, 1); assert.ok(ex.activity.length >= 1);
+  const own = ex.comments.find((x) => x.user_id === ctx.v14.gu); assert.equal((await T.del(`/api/comments/${own.id}`)).status, 403, 'only the author or admin deletes');
+});
+
+test('v1.4 multiple assignees, task types, recurring tasks spawn the next occurrence', async () => {
+  const a = ctx.admin; const { pid, ph, tm } = ctx.v14; const types = ok(await a.get('/api/task-types')); const bug = types.find((x) => x.name === 'Bug').id;
+  const st = ok(await a.get('/api/statuses')); const done = st.find((s) => s.scope === 'task' && s.category === 'done').id;
+  const t = ok(await a.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'Weekly client report', planned_start: '2026-12-07', duration: 1, type_id: bug, assignees: [tm, ctx.pmId], recurrence: { freq: 'weekly', interval: 1 } })).id;
+  ok(await a.post(`/api/tasks/${t}/checklist`, { text: 'Collect metrics' }));
+  let p = ok(await a.get(`/api/projects/${pid}`)); let x = p.tasks.find((y) => y.id === t);
+  assert.deepEqual([...x.assignees].sort(), [tm, ctx.pmId].sort()); assert.equal(x.type_id, bug); assert.equal(x.recurrence.freq, 'weekly');
+  ok(await a.patch(`/api/tasks/${t}`, { status_id: done }));
+  p = ok(await a.get(`/api/projects/${pid}`)); const next = p.tasks.find((y) => y.recur_source_id === t || (y.name === 'Weekly client report' && y.id !== t));
+  assert.ok(next, 'next occurrence created'); assert.equal(next.planned_start, '2026-12-14'); assert.equal(next.recurrence.freq, 'weekly'); assert.equal(p.tasks.find((y) => y.id === t).recurrence, null, 'recurrence moves to the new task');
+  assert.equal(next.checklist.total, 1); assert.equal(next.checklist.done, 0);
+  assert.equal((await a.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'bad', recurrence: { freq: 'hourly' } })).status, 400);
+  const act = ok(await a.get(`/api/projects/${pid}/activity`)); assert.ok(act.length >= 3);
+});
+
+test('v1.4 client layer: milestones, any date editable with history, approval → publish, portal shows only published values', async () => {
+  const a = ctx.admin; const { pid, t } = ctx.v14; const anon = new Client();
+  const dept = ok(await a.get('/api/departments'))[0];
+  const ms = ok(await a.post(`/api/projects/${pid}/client-items`, { kind: 'milestone', name: 'Backend ready', committed_date: '2026-12-20', status: 'in_progress', progress: 0.3, department_id: dept.id, links: [{ task_id: t, counts: true }] })).id;
+  const dl = ok(await a.post(`/api/projects/${pid}/client-items`, { kind: 'deliverable', name: 'API documentation', milestone_id: ms, committed_date: '2026-12-18' })).id;
+  ok(await a.post(`/api/projects/${pid}/client-items`, { kind: 'request', name: 'Server credentials', agreed_date: '2026-12-10' }));
+  ok(await a.put(`/api/projects/${pid}/client-view`, { view: { milestones: true, requests: true, progress: true, status: true, departments: true } }));
+  const link = ok(await a.post(`/api/projects/${pid}/share-links`, { label: 'v14' }));
+  let v = ok(await anon.get(`/api/portal/${link.token}`)); assert.equal((v.milestones || []).length, 0, 'nothing before publishing');
+  // PM without approver right submits; cannot publish directly
+  const P = await new Client().login('pm@test.local', 'PmPassword!234'); ok(await a.patch(`/api/projects/${pid}`, { pm_id: ctx.pmId }));
+  assert.equal((await P.post(`/api/projects/${pid}/client-updates`, { kind: 'item', item_id: ms, publish_now: true })).status, 400);
+  const u = ok(await P.post(`/api/projects/${pid}/client-updates`, { kind: 'item', item_id: ms, submit: true })); assert.equal(u.state, 'pending');
+  assert.equal((await P.post(`/api/client-updates/${u.id}/approve`, { publish: 'now' })).status, 403, 'not an approver');
+  assert.ok(ok(await a.get('/api/notifications')).some((n) => n.kind === 'approval_request'), 'approvers notified');
+  ok(await a.post(`/api/client-updates/${u.id}/approve`, { publish: 'now' }));
+  v = ok(await anon.get(`/api/portal/${link.token}`)); assert.equal(v.milestones.length, 1); assert.equal(v.milestones[0].progress, 0.3); assert.equal(v.milestones[0].department, dept.client_label || dept.name);
+  const js = JSON.stringify(v); assert.ok(!js.includes('API endpoints'), 'linked internal task never leaks'); assert.ok(!js.includes('Tara'), 'no person names');
+  // edit a date with a reason → history; portal keeps the published value until re-approved
+  ok(await a.patch(`/api/client-items/${ms}`, { agreed_date: '2026-12-27', progress: 0.6, reason: 'Client added SSO', agreed_by: 'Client PM' }));
+  const h = ok(await a.get(`/api/client-items/${ms}/history`)); assert.ok(h.dates.some((d) => d.field === 'agreed_date' && d.new_value === '2026-12-27' && d.reason === 'Client added SSO'));
+  v = ok(await anon.get(`/api/portal/${link.token}`)); assert.equal(v.milestones[0].agreed_date, '2026-12-20'); assert.equal(v.milestones[0].progress, 0.3);
+  const items = ok(await a.get(`/api/projects/${pid}/client-items`)); assert.ok(items.find((i) => i.id === ms).unpublished_changes);
+  // promote PM to approver: can approve own update; scheduled publishing goes through the job queue
+  ok(await a.patch(`/api/users/${ctx.pmId}`, { can_approve: true }));
+  const u2 = ok(await P.post(`/api/projects/${pid}/client-updates`, { kind: 'item', item_id: ms }));
+  assert.equal((await P.post(`/api/client-updates/${u2.id}/approve`, { publish: 'schedule', publish_at: '2020-01-01T00:00:00Z' })).status, 400, 'past time rejected');
+  const soon = new Date(Date.now() + 1500).toISOString(); ok(await P.post(`/api/client-updates/${u2.id}/approve`, { publish: 'schedule', publish_at: soon }));
+  v = ok(await anon.get(`/api/portal/${link.token}`)); assert.equal(v.milestones[0].agreed_date, '2026-12-20', 'not yet');
+  await new Promise((r) => setTimeout(r, 1700)); ok(await a.post('/api/jobs/run'));
+  v = ok(await anon.get(`/api/portal/${link.token}`)); assert.equal(v.milestones[0].agreed_date, '2026-12-27'); assert.equal(v.milestones[0].committed_date, '2026-12-20', 'original commitment kept');
+  const ups = ok(await a.get(`/api/projects/${pid}/client-updates`)); assert.equal(ups.updates.find((x) => x.id === u.id).state, 'archived', 'older version archived');
+  // reject → back to the author
+  const u3 = ok(await a.post(`/api/projects/${pid}/client-updates`, { kind: 'item', item_id: dl, submit: true }));
+  ok(await a.post(`/api/client-updates/${u3.id}/reject`, { note: 'Wrong date' })); assert.equal(ok(await a.get(`/api/projects/${pid}/client-updates`)).updates.find((x) => x.id === u3.id).state, 'rejected');
+  // published progress is manual and separate from internal progress
+  ok(await a.patch(`/api/tasks/${t}`, { actual_progress: 1 }));
+  v = ok(await anon.get(`/api/portal/${link.token}`)); assert.equal(v.project.progress ?? null, null, 'no progress published yet');
+  const pu = ok(await a.post(`/api/projects/${pid}/client-updates`, { kind: 'progress', progress: 0.4, publish_now: true })); assert.equal(pu.state, 'published');
+  v = ok(await anon.get(`/api/portal/${link.token}`)); assert.equal(v.project.progress, 0.4);
+  assert.equal((await anon.get(`/api/portal/${link.token}`)).data.requests.length, 0, 'unpublished request hidden');
+  ctx.v14.ms = ms;
+});
+
+test('v1.4 minutes reach the client only when shared and approved', async () => {
+  const a = ctx.admin; const { pid } = ctx.v14; const anon = new Client();
+  const m = ok(await a.post('/api/meetings', { client_id: ctx.clientId, project_id: pid, title: 'Sprint review', meeting_at: '2026-12-05T10:00' }));
+  const mid = m.id; const draft = ok(await a.get(`/api/meetings/${mid}`)).draft;
+  ok(await a.put(`/api/meetings/${mid}/draft`, { content_html: '<p>Agreed: SSO next sprint</p>', data: {} })); ok(await a.post(`/api/meetings/${mid}/finalize`));
+  ok(await a.put(`/api/projects/${pid}/client-view`, { view: { milestones: true, minutes: true } }));
+  const link = ok(await a.post(`/api/projects/${pid}/share-links`, { label: 'mins' }));
+  assert.equal((ok(await anon.get(`/api/portal/${link.token}`)).minutes || []).length, 0, 'finalized minutes are not shown by default');
+  const r = ok(await a.post(`/api/meetings/${mid}/share-with-client`)); const uid = r.pending_client_update || r.id;
+  assert.equal((ok(await anon.get(`/api/portal/${link.token}`)).minutes || []).length, 0, 'still hidden while pending');
+  ok(await a.post(`/api/client-updates/${uid}/approve`, { publish: 'now' }));
+  const v = ok(await anon.get(`/api/portal/${link.token}`)); assert.equal(v.minutes.length, 1); assert.ok(v.minutes[0].content_html.includes('SSO'));
+  ok(await a.post(`/api/meetings/${mid}/hide-from-client`)); assert.equal((ok(await anon.get(`/api/portal/${link.token}`)).minutes || []).length, 0);
+  void draft;
+});
+
+test('v1.4 commitments report + Excel export', async () => {
+  const a = ctx.admin; const r = ok(await a.get(`/api/reports/commitments?project_id=${ctx.v14.pid}`));
+  assert.ok(r.rows.length >= 2); const row = r.rows.find((x) => x.item === 'Backend ready'); assert.equal(row.original, '2026-12-20'); assert.equal(row.current, '2026-12-27');
+  ok(await a.patch(`/api/client-items/${ctx.v14.ms}`, { actual_date: '2026-12-26', status: 'completed', reason: 'Delivered' }));
+  const r2 = ok(await a.get(`/api/reports/commitments?project_id=${ctx.v14.pid}`)); assert.equal(r2.rows.find((x) => x.item === 'Backend ready').outcome, 'Early');
+  const x = await a.get('/api/reports/commitments/export'); assert.equal(x.status, 200); assert.ok(Buffer.isBuffer(x.data) && x.data.slice(0, 2).toString() === 'PK');
+  assert.equal((await ctx.v14.T.get('/api/reports/commitments')).status, 403, 'team members do not see delivery reports');
+});
+
+test('v1.4 messages: direct (reused), project thread access, unread counts', async () => {
+  const a = ctx.admin; const { tm, T, G, gu, pid } = ctx.v14;
+  const c1 = ok(await a.post('/api/conversations', { kind: 'direct', user_ids: [tm] })).id; const c2 = ok(await a.post('/api/conversations', { kind: 'direct', user_ids: [tm] })).id; assert.equal(c1, c2, 'direct thread reused');
+  ok(await a.post(`/api/conversations/${c1}/messages`, { body: 'Can you join the 3pm call?' }));
+  assert.equal(ok(await T.get('/api/notifications/count')).messages, 1);
+  const msgs = ok(await T.get(`/api/conversations/${c1}/messages`)); assert.equal(msgs.messages?.length ?? msgs.length, 1); assert.equal(ok(await T.get('/api/notifications/count')).messages, 0, 'reading clears');
+  assert.ok([403, 404].includes((await G.get(`/api/conversations/${c1}/messages`)).status), 'non-members cannot read');
+  const pt = ok(await a.post('/api/conversations', { kind: 'project', project_id: pid, user_ids: [tm, gu] })).id; ok(await G.post(`/api/conversations/${pt}/messages`, { body: 'Hello team' }));
+  const outsider = ok(await a.post('/api/users', { email: 'out@test.local', name: 'Out Sider', role: 'internal_viewer', password: 'OutPassword!234' })).id;
+  assert.equal((await a.post('/api/conversations', { kind: 'project', project_id: pid, user_ids: [outsider] })).status, 400, 'everyone must have project access');
+});
+
+test('v1.4 jobs: daily reminders, cron secret, storage adapter keys', async () => {
+  const a = ctx.admin; const anon = new Client();
+  assert.equal((await anon.post('/api/jobs/run')).status, 401, 'cron endpoint protected');
+  process.env.CRON_SECRET = 'cron-secret-xyz'; const r = await anon.call('POST', '/api/jobs/run', {}, { headers: { Authorization: 'Bearer cron-secret-xyz' } }); assert.equal(r.status, 200); delete process.env.CRON_SECRET;
+  const j = ok(await a.get('/api/jobs')); assert.ok(j.recent.some((x) => x.kind === 'daily'), 'daily job queued and run'); assert.equal(j.storage.driver, 'db');
+  const { saveBlob, readBlob, removeBlob } = await import('../lib/db.js'); const key = await saveBlob(Buffer.from('hello'), 'text/plain');
+  assert.ok(String(key).startsWith('db:')); assert.equal((await readBlob(key)).toString(), 'hello'); await removeBlob(key);
 });

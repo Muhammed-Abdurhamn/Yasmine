@@ -14,7 +14,7 @@ Internal project-management and client-reporting web app for Trendlix. It covers
 | **Dashboard** | KPI tiles, overall-progress ring, projects by health, upcoming milestones, recent projects, quick access, tasks needing attention, deadlines. Filters by client, project, PM, status and dates. |
 | **Clients** | Profiles, projects per client, meeting history, archive/restore. |
 | **Projects** | Create, edit, archive, duplicate (independent copy, dates shifted to a new kick-off), reusable templates, Excel import wizard with column mapping. |
-| **Phases & tasks** | Phases → tasks/milestones: reorder, move between phases, duplicate. Planned dates are calculated from working days, holidays and dependencies (FS/SS/FF + lag). Editing a date pushes dependent tasks later; dependency loops are rejected. Responsible party can be Trendlix, Client, Third party (with name and type) or Joint. |
+| **Phases & tasks** | Folders → phases → tasks and subtasks: reorder, move between phases, duplicate. Planned dates are calculated from working days, holidays and dependencies (FS/SS/FF + lag). Editing a date pushes dependent tasks later; dependency loops are rejected. Responsible party can be Trendlix, Client, Third party (with name and type) or Joint. |
 | **Timeline & Gantt** | Day/week/month views, collapsible phases, planned bar + actual fill + planned-progress tick, milestones, dependency lines (third-party dashed), today line, tooltips, filters, drag to reschedule. |
 | **Monitoring** | Status (configurable) and health (calculated: on track / at risk / delayed…) are kept separate. Overdue detection and an alerts bell. |
 | **Client portal** | One secret link per project, multiple links allowed. Nothing is shown unless switched on (deny by default). Links can be revoked, regenerated or set to expire. Strictly read-only. Same dark/light theme. |
@@ -22,7 +22,10 @@ Internal project-management and client-reporting web app for Trendlix. It covers
 | **Excel** | Import an existing timeline workbook; export through the original workbook (formulas, conditional-format Gantt, merged cells, hidden *Phase Summary* sheet and chart, logo, print setup preserved). PDF export too. |
 | **Meeting Minutes** | Grouped by client or listed by date; rich-text editor (headings, bold/italic/underline/strike, lists, tables, alignment); structured attendees, agenda, decisions, action items and notes; attachments (upload, rename, download, delete); draft autosave; **Finalize**; **Rewrite finalized MoM** vs **Create new revision**; full revision history; Word/PDF download of any revision in the Trendlix house format (logo, date, “‹Client› Minutes of Meeting “N””, Attendees, Key points discussed), with a replaceable Word template. Finalized minutes can never be deleted or overwritten. |
 | **Notes & To-Dos** | Private to each user — no role, including Super Admin, can see another user's records (enforced on the server and with DB triggers). Notes have list and sticky-note views, priorities, categories, colours, pinning, links, attachments and **interactive checklists** that save automatically. To-dos have due dates, priorities and pending/completed/overdue/upcoming filters. General or per-project, with a "My notes & to-dos" tab on every project. Never included in portal links, reports or exports. |
-| **Reports** | Portfolio report with filters (client, PM, status, health, dates) → Excel or PDF; per-project Excel/PDF in the original design. |
+| **Client layer (v1.4)** | Milestones, deliverables and client actions with original / agreed / actual dates and full date history; manual published progress; approval workflow (draft → approval → publish now or scheduled); client updates screen with before/after preview; portal shows only published values and the department, never people or tasks; minutes shared with the client only after approval. |
+| **Collaboration (v1.4)** | Comments with @mentions, checklists, multiple assignees, task types, recurring tasks, activity history; in-app notifications and Inbox; direct, group and project messages. Roles: Super Admin, Project Manager (optional approver right), Team Member, Internal Viewer, Guest. |
+| **Views (v1.4)** | List, Board, Calendar, Gantt, Timeline lanes, Workload, Team, Activity. |
+| **Reports** | Delivery commitments report (original vs agreed vs actual, Excel). Portfolio report with filters (client, PM, status, health, dates) → Excel or PDF; per-project Excel/PDF in the original design. |
 | **Admin** | Users and roles; statuses per scope (name, colour, category, order, default); working calendars with holidays; health thresholds; Excel and Word template management. |
 | **UX** | Global search (Ctrl/⌘ K), dark mode (brand palette, default) and light mode, responsive layout down to phone width. |
 
@@ -65,6 +68,9 @@ They cover: auth, roles and permission boundaries, Excel import/export fidelity,
 | `CLIENT_DIST` | optional | Folder of the built client (default `../client/dist`). |
 | `PORT` | optional | Default `3000`. |
 | `COOKIE_SECURE` | optional | `false` only for testing over plain HTTP on a local network. |
+| `STORAGE_DRIVER` | optional | `db` (default: files in the database), `disk` (+ `STORAGE_DIR`) or `s3` (+ `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, optional `S3_ENDPOINT` for R2/MinIO/Spaces). Existing files keep working after a switch. |
+| `CRON_SECRET` | recommended on Vercel | Protects `/api/jobs/run` (Vercel Cron sends it as a Bearer token). |
+| `JOBS_DISABLED` | optional | `1` stops the once-a-minute background job loop in the Node process. |
 
 ## 5. Deploy
 

@@ -39,17 +39,20 @@ export function plannedProgress(t, statusDate, cal = {}) {
 // Actual progress is recorded by the PM (0–1). A task flagged complete counts as 1.
 export const actualProgress = (t) => (t.actual_end && !t.actual_progress ? 1 : Math.max(0, Math.min(1, Number(t.actual_progress) || 0)));
 
-const weight = (t, cal) => Number(t.weight) || networkdays(t.planned_start, t.planned_end, cal.weekend, cal.holidays) || 1;
+// Roll-up of actual (work done) and planned (time elapsed) progress, weighted by each task's weight or its working days.
+// Cancelled tasks are left out. Undated tasks still count towards actual progress (weight 1), so completing them always moves the bar.
+const weight = (t, cal) => Number(t.weight) || (t.planned_start && t.planned_end ? networkdays(t.planned_start, t.planned_end, cal.weekend, cal.holidays) : 0) || 1;
 export function rollup(tasks, statusDate, cal = {}) {
-  const items = tasks.filter((t) => t.planned_start && t.planned_end);
-  if (!items.length) return { planned: 0, actual: 0, start: null, end: null, aStart: null, aEnd: null };
-  const w = items.reduce((s, t) => s + weight(t, cal), 0);
-  const planned = items.reduce((s, t) => s + weight(t, cal) * plannedProgress(t, statusDate, cal), 0) / w;
-  const actual = items.reduce((s, t) => s + weight(t, cal) * actualProgress(t), 0) / w;
-  const starts = items.map((t) => t.actual_start).filter(Boolean).sort();
-  const allEnded = items.every((t) => t.actual_end);
-  return { planned, actual, start: items.map((t) => t.planned_start).sort()[0], end: items.map((t) => t.planned_end).sort().pop(),
-    aStart: starts[0] || null, aEnd: allEnded ? items.map((t) => t.actual_end).sort().pop() : null };
+  const live = tasks.filter((t) => t.category !== 'cancelled'); const dated = live.filter((t) => t.planned_start && t.planned_end);
+  if (!live.length) return { planned: 0, actual: 0, start: null, end: null, aStart: null, aEnd: null };
+  const sum = (arr, f) => arr.reduce((s, t) => s + f(t), 0);
+  const wAll = sum(live, (t) => weight(t, cal)); const wDated = sum(dated, (t) => weight(t, cal));
+  const planned = wDated ? sum(dated, (t) => weight(t, cal) * (t.planned_progress ?? plannedProgress(t, statusDate, cal))) / wDated : 0;
+  const actual = sum(live, (t) => weight(t, cal) * actualProgress(t)) / wAll;
+  const starts = live.map((t) => t.actual_start).filter(Boolean).sort();
+  const allEnded = live.every((t) => t.actual_end);
+  return { planned, actual, start: dated.map((t) => t.planned_start).sort()[0] || null, end: dated.map((t) => t.planned_end).sort().pop() || null,
+    aStart: starts[0] || null, aEnd: allEnded ? live.map((t) => t.actual_end).sort().pop() : null };
 }
 
 export const DEFAULT_THRESHOLDS = { atRisk: 0.1, delayed: 0.25 };

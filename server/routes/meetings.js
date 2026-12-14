@@ -3,7 +3,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { route, bad, forbidden, notFound, HttpError } from '../lib/http.js';
 import { all, get, run, tx, json, saveBlob, readBlob, removeBlob, filterAsync, mapAsync } from '../lib/db.js';
-import { loadProject, canView, canEdit, requireRole, isMember } from '../lib/service.js';
+import { loadProject, canView, canEdit, requireRole, isMember, isRestricted } from '../lib/service.js';
+import { requestShare } from '../lib/publish.js';
 import { sanitizeHtml, htmlToText, fillTemplate, buildDefaultTemplate, convertToPdf } from '../lib/mom.js';
 import { parseISO } from '../lib/schedule.js';
 
@@ -15,7 +16,7 @@ const safeName = (n) => String(n || 'file').replace(/[\\/:*?"<>|\u0000-\u001f]+/
 async function meetingAccess(ctx, id, { edit = false } = {}) {
   const m = (await get('SELECT * FROM meetings WHERE id=?', Number(id))); if (!m) throw notFound('Meeting not found');
   const u = ctx.user; const p = m.project_id ? (await get('SELECT * FROM projects WHERE id=?', m.project_id)) : null;
-  if (u.role === 'internal_viewer') { if (edit || !p || !(await isMember(u, p.id))) throw notFound('Meeting not found'); return { m, p, readFinalOnly: true }; }
+  if (isRestricted(u)) { if (edit || !p || !(await canView(u, p))) throw notFound('Meeting not found'); return { m, p, readFinalOnly: true }; }
   if (edit && u.role !== 'super_admin' && !(p ? (await canEdit(u, p)) : true)) throw forbidden('You can only edit minutes for projects assigned to you');
   return { m, p };
 }
@@ -42,7 +43,7 @@ route('GET', '/api/meetings', async (ctx) => {
       (SELECT COUNT(*) FROM meeting_revisions WHERE meeting_id=m.id AND state='draft') AS has_draft, (SELECT COUNT(*) FROM files WHERE owner_type='meeting' AND owner_id=m.id) AS attachment_count
     FROM meetings m JOIN clients c ON c.id=m.client_id LEFT JOIN projects p ON p.id=m.project_id
     WHERE ${where.join(' AND ')} ORDER BY m.meeting_at ${q.order === 'asc' ? 'ASC' : 'DESC'}`, ...params));
-  if (ctx.user.role === 'internal_viewer') rows = await filterAsync(rows, async (m) => m.project_id && (await isMember(ctx.user, m.project_id)) && m.official_rev_id);
+  if (isRestricted(ctx.user)) rows = await filterAsync(rows, async (m) => m.project_id && m.official_rev_id && (await canView(ctx.user, (await get('SELECT * FROM projects WHERE id=?', m.project_id)))));
   if (q.status === 'draft') rows = rows.filter((m) => m.has_draft); if (q.status === 'final') rows = rows.filter((m) => m.official_rev_id);
   return rows.map((m) => ({ ...m, has_draft: !!m.has_draft, status: m.has_draft ? (m.official_rev_id ? 'revising' : 'draft') : 'final' }));
 });
@@ -145,15 +146,17 @@ route('GET', '/api/meetings/:id/download', async (ctx) => {
   const dateS = String(r.meeting_at).slice(0, 10); const timeS = String(r.meeting_at).includes('T') ? String(r.meeting_at).slice(11, 16) : '';
   const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   const dateLong = /^\d{4}-\d{2}-\d{2}/.test(dateS) ? `${MONTHS[Number(dateS.slice(5, 7)) - 1]}, ${Number(dateS.slice(8, 10))}, ${dateS.slice(0, 4)}` : dateS; // house style: "November, 20, 2024"
-  const meetingNo = (await get('SELECT COUNT(*) n FROM meetings WHERE client_id=? AND (meeting_at < ? OR (meeting_at = ? AND id <= ?))', m.client_id, m.meeting_at, m.meeting_at, m.id)).n; // nth meeting with this client
-  const clientShort = client.code || client.name; const generic = /minutes of meeting/i.test(r.title);
+  // Numbered per project when the meeting belongs to one (otherwise per client); the title shows the project name, not a code.
+  const meetingNo = m.project_id ? (await get('SELECT COUNT(*) n FROM meetings WHERE project_id=? AND (meeting_at < ? OR (meeting_at = ? AND id <= ?))', m.project_id, m.meeting_at, m.meeting_at, m.id)).n
+    : (await get('SELECT COUNT(*) n FROM meetings WHERE client_id=? AND project_id IS NULL AND (meeting_at < ? OR (meeting_at = ? AND id <= ?))', m.client_id, m.meeting_at, m.meeting_at, m.id)).n;
+  const clientShort = client.code || client.name; const titleName = project?.name || client.name; const generic = /minutes of meeting/i.test(r.title) || r.title.trim() === titleName;
   const statusNote = r.state === 'draft' ? `Draft – Rev ${r.rev_no}` : r.state === 'superseded' ? `Superseded – Rev ${r.rev_no}` : r.rev_no > 1 ? `Revision ${r.rev_no}` : '';
   const tpl = await activeTemplate();
-  const docx = await fillTemplate(tpl.buf, { fields: { title: r.title, subtitle: generic ? '' : r.title, client: client.name, client_short: clientShort, client_code: client.code || '', meeting_no: String(meetingNo), project: project?.name || '', date: dateS, date_long: dateLong, time: timeS,
+  const docx = await fillTemplate(tpl.buf, { fields: { title: r.title, subtitle: generic ? '' : r.title, client: client.name, client_short: clientShort, client_code: client.code || '', title_name: titleName, meeting_no: String(meetingNo), project: project?.name || '', date: dateS, date_long: dateLong, time: timeS,
       location: m.location || '', meta_line: [project?.name, timeS, m.location].filter(Boolean).join(' · '), attendees: (d.attendees || []).map((a) => a.name).join(', '),
       revision: `Rev ${r.rev_no}`, status: r.state === 'draft' ? 'Draft' : r.state === 'superseded' ? 'Superseded' : 'Final', status_note: statusNote, prepared_by: (await userName(r.finalized_by || r.created_by)) || '', generated: new Date().toISOString().slice(0, 10) },
     blocks: { minutes: r.content_html, action_items: d.action_items, agenda: d.agenda, decisions: d.decisions, notes: d.notes, attendees: (d.attendees || []).map((a) => a.name) } });
-  const base = safeName(`${client.name} - ${r.title} - Rev ${r.rev_no}${r.state === 'draft' ? ' (draft)' : ''}`);
+  const base = safeName(`${titleName} - Minutes of Meeting ${meetingNo}${r.rev_no > 1 ? ` - Rev ${r.rev_no}` : ''}${r.state === 'draft' ? ' (draft)' : ''}`);
   if (ctx.query.format === 'pdf') return { __file: true, buffer: await convertToPdf(docx, 'docx'), type: 'application/pdf', name: `${base}.pdf` };
   return { __file: true, buffer: docx, type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', name: `${base}.docx` };
 });
@@ -185,6 +188,14 @@ route('POST', '/api/files', async (ctx) => {
 }, { raw: true, limit: 26e6 });
 const fileOf = async (ctx, edit) => { const f = (await get('SELECT * FROM files WHERE id=?', Number(ctx.params.id))); if (!f || !['meeting', 'project'].includes(f.owner_type)) throw notFound('File not found'); (await ownerAccess(ctx, f.owner_type, f.owner_id, edit)); return f; };
 route('GET', '/api/files/:id/download', async (ctx) => { const f = (await fileOf(ctx, false)); return { __file: true, buffer: (await readBlob(f.path)), type: f.mime || 'application/octet-stream', name: f.name }; });
-route('PATCH', '/api/files/:id', async (ctx) => { const f = (await fileOf(ctx, true)); (await run('UPDATE files SET name=?, client_visible=? WHERE id=?', ctx.body.name ? safeName(ctx.body.name) : f.name, ctx.body.client_visible === undefined ? f.client_visible : ctx.body.client_visible ? 1 : 0, f.id)); return { ok: true }; });
+route('PATCH', '/api/files/:id', async (ctx) => { // showing a project file to the client needs approval; hiding it is immediate
+  const f = (await fileOf(ctx, true)); const share = ctx.body.client_visible === true && !f.client_visible && f.owner_type === 'project';
+  (await run('UPDATE files SET name=?, client_visible=? WHERE id=?', ctx.body.name ? safeName(ctx.body.name) : f.name, ctx.body.client_visible === false ? 0 : f.client_visible, f.id));
+  return { ok: true, pending_client_update: share ? (await requestShare(ctx.user, (await get('SELECT * FROM projects WHERE id=?', f.owner_id)), 'file', { file_id: f.id })) : null }; });
+route('POST', '/api/meetings/:id/share-with-client', async (ctx) => { // minutes never show to the client unless the PM picks them and they are approved
+  const { m, p } = (await meetingAccess(ctx, ctx.params.id, { edit: true })); if (!p) throw bad('Link the meeting to a project first');
+  return { pending_client_update: (await requestShare(ctx.user, p, 'minutes', { meeting_id: m.id })) };
+});
+route('POST', '/api/meetings/:id/hide-from-client', async (ctx) => { const { m } = (await meetingAccess(ctx, ctx.params.id, { edit: true })); (await run('UPDATE meetings SET client_visible=0 WHERE id=?', m.id)); return { ok: true }; });
 route('DELETE', '/api/files/:id', async (ctx) => { const f = (await fileOf(ctx, true)); await removeBlob(f.path); (await run('DELETE FROM files WHERE id=?', f.id)); return { ok: true }; });
 route('GET', '/api/projects/:id/files', async (ctx) => { const p = (await loadProject(ctx, ctx.params.id)); return (await all("SELECT id,name,size,mime,client_visible,created_at FROM files WHERE owner_type='project' AND owner_id=? ORDER BY id DESC", p.id)).map((f) => ({ ...f, client_visible: !!f.client_visible })); });

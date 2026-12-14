@@ -100,13 +100,18 @@ export function htmlToOoxml(html, { hasHeadingStyles = false } = {}) {
   return out.join('');
 }
 const textBlock = (t) => String(t || '').split('\n').filter((l) => l.trim()).map((l) => para(`<w:r><w:t xml:space="preserve">${esc(l)}</w:t></w:r>`)).join('');
+// Action items table: a column appears only if at least one item fills it (an empty "Due" or "Responsible" column is left out entirely).
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const niceDate = (d) => (/^\d{4}-\d{2}-\d{2}$/.test(d || '') ? `${Number(d.slice(8, 10))} ${MON[Number(d.slice(5, 7)) - 1]} ${d.slice(0, 4)}` : d || '');
 function actionTable(items) {
-  if (!items?.length) return '<w:p/>';
+  items = (items || []).filter((a) => String(a?.text || '').trim()); if (!items.length) return '<w:p/>';
+  const cols = [{ key: 'text', head: 'Action', w: 4500 }, { key: 'responsible', head: 'Responsible', w: 2700 }, { key: 'due', head: 'Due', w: 1800, fmt: niceDate }]
+    .filter((c) => c.key === 'text' || items.some((a) => String(a[c.key] || '').trim()));
+  const total = cols.reduce((s, c) => s + c.w, 0);
   const bd = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((s) => `<w:${s} w:val="single" w:sz="4" w:space="0" w:color="8C96A3"/>`).join('');
-  const cell = (t, w, h) => `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="pct"/>${h ? '<w:shd w:val="clear" w:color="auto" w:fill="E7EBF0"/>' : ''}</w:tcPr>${para(`<w:r>${h ? '<w:rPr><w:b/></w:rPr>' : ''}<w:t xml:space="preserve">${esc(t)}</w:t></w:r>`)}</w:tc>`;
-  const W = [2800, 1200, 700]; const head = ['Action', 'Responsible', 'Due'];
-  return `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>${bd}</w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="2700"/><w:gridCol w:w="1800"/></w:tblGrid>` +
-    `<w:tr>${head.map((h, i) => cell(h, W[i], true)).join('')}</w:tr>` + items.map((a) => `<w:tr>${[a.text, a.responsible, a.due].map((v, i) => cell(v || '', W[i])).join('')}</w:tr>`).join('') + '</w:tbl><w:p/>';
+  const cell = (t, w, h) => `<w:tc><w:tcPr><w:tcW w:w="${Math.round((w / total) * 5000)}" w:type="pct"/>${h ? '<w:shd w:val="clear" w:color="auto" w:fill="E7EBF0"/>' : ''}</w:tcPr>${para(`<w:r>${h ? '<w:rPr><w:b/></w:rPr>' : ''}<w:t xml:space="preserve">${esc(t)}</w:t></w:r>`)}</w:tc>`;
+  return `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>${bd}</w:tblBorders></w:tblPr><w:tblGrid>${cols.map((c) => `<w:gridCol w:w="${Math.round((c.w / total) * 9000)}"/>`).join('')}</w:tblGrid>` +
+    `<w:tr>${cols.map((c) => cell(c.head, c.w, true)).join('')}</w:tr>` + items.map((a) => `<w:tr>${cols.map((c) => cell((c.fmt ? c.fmt(a[c.key]) : a[c.key]) || '', c.w)).join('')}</w:tr>`).join('') + '</w:tbl><w:p/>';
 }
 
 // ---------- template filling ----------
@@ -132,7 +137,7 @@ export async function fillTemplate(templateBuf, { fields, blocks }) {
   const styles = zip.file('word/styles.xml') ? await zip.file('word/styles.xml').async('string') : '';
   const hasHeadingStyles = /w:styleId="Heading1"/.test(styles);
   const blockXml = { minutes: htmlToOoxml(blocks.minutes || '', { hasHeadingStyles }), action_items: actionTable(blocks.action_items), agenda: textBlock(blocks.agenda), decisions: textBlock(blocks.decisions), notes: textBlock(blocks.notes), attendees_list: bulletList(blocks.attendees || []) };
-  const hasContent = (k) => (k in fields ? String(fields[k] ?? '').trim() !== '' : k === 'minutes' ? !!htmlToText(blocks.minutes) : k === 'action_items' ? !!blocks.action_items?.length : k === 'attendees_list' ? !!(blocks.attendees || []).filter(Boolean).length : !!String(blocks[k] || '').trim());
+  const hasContent = (k) => (k in fields ? String(fields[k] ?? '').trim() !== '' : k === 'minutes' ? !!htmlToText(blocks.minutes) : k === 'action_items' ? !!(blocks.action_items || []).some((a) => String(a?.text || '').trim()) : k === 'attendees_list' ? !!(blocks.attendees || []).filter(Boolean).length : !!String(blocks[k] || '').trim());
   const parts = Object.keys(zip.files).filter((p) => /^word\/(document|header\d*|footer\d*)\.xml$/.test(p));
   let minutesPlaced = false;
   for (const p of parts) {
@@ -172,10 +177,10 @@ export async function buildDefaultTemplate() {
     + `<w:tc><w:tcPr><w:tcW w:w="3960" w:type="dxa"/></w:tcPr>${p(t('{{date_long}}'), { jc: 'right' })}${p(t('{{?status_note}}{{status_note}}', '<w:i/><w:color w:val="7F7F7F"/><w:sz w:val="18"/>'), { jc: 'right' })}</w:tc></w:tr></w:tbl>`;
   const section = (label, block) => p(t(`{{?${block}}}${label}`, '<w:b/>'), { before: 240, after: 120 }) + p(t(`{{?${block}}}{{${block}}}`));
   const body = head
-    + p(t('{{client_short}} Minutes of Meeting “{{meeting_no}}”', '<w:b/><w:sz w:val="24"/>'), { jc: 'center', before: 240, after: 0 })
+    + p(t('{{title_name}} Minutes of Meeting “{{meeting_no}}”', '<w:b/><w:sz w:val="24"/>'), { jc: 'center', before: 240, after: 0 })
     + p(t('{{?subtitle}}{{subtitle}}', '<w:color w:val="595959"/>'), { jc: 'center' })
     + section('Attendees:', 'attendees_list') + section('Agenda:', 'agenda')
-    + p(t('Key points Discussed:', '<w:b/>'), { before: 240, after: 120 }) + p(t('{{minutes}}'))
+    + section('Key points Discussed:', 'minutes')
     + section('Decisions:', 'decisions') + section('Action Items:', 'action_items') + section('Additional Notes:', 'notes');
   const border = (side) => `<w:${side} w:val="double" w:sz="4" w:space="24" w:color="000000"/>`;
   zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${W}><w:body>${body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1440" w:bottom="1080" w:left="1440" w:header="708" w:footer="708"/><w:pgBorders w:offsetFrom="page">${['top', 'left', 'bottom', 'right'].map(border).join('')}</w:pgBorders></w:sectPr></w:body></w:document>`);

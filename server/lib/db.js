@@ -11,7 +11,7 @@ import { DEFAULT_MANIFEST } from './xlsxTemplate.js';
 
 export const DATA_DIR = process.env.DATA_DIR || path.resolve('data');
 export const ASSET_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data'); // files bundled with the code
-const NO_ID = new Set(['project_members', 'settings']);
+const NO_ID = new Set(['task_assignees', 'client_item_tasks', 'conversation_members', 'project_members', 'settings']);
 const als = new AsyncLocalStorage(); const boot = new AsyncLocalStorage(); // boot: queries made by init() itself must not wait for init()
 let driver = null; let ready = null;
 
@@ -71,7 +71,7 @@ export async function closeDb() { if (driver) await driver.close(); driver = nul
 
 const NOW = "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')";
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS users(id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN('super_admin','project_manager','internal_viewer')),
+CREATE TABLE IF NOT EXISTS users(id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL,
   password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT ${NOW});
 CREATE TABLE IF NOT EXISTS clients(id SERIAL PRIMARY KEY, name TEXT NOT NULL, code TEXT, industry TEXT, contact_name TEXT, contact_email TEXT, contact_phone TEXT,
   notes TEXT, archived INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT ${NOW});
@@ -134,8 +134,105 @@ CREATE INDEX IF NOT EXISTS ix_projects_client ON projects(client_id);
 CREATE INDEX IF NOT EXISTS ix_meetings_client ON meetings(client_id, meeting_at);
 CREATE INDEX IF NOT EXISTS ix_files_owner ON files(owner_type, owner_id);
 CREATE INDEX IF NOT EXISTS ix_revisions_meeting ON meeting_revisions(meeting_id, rev_no);
+-- v3: departments, folders, subtasks, custom fields, per-project client view, re-copyable client links, project contact person
+CREATE TABLE IF NOT EXISTS departments(id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, client_label TEXT, sort_order INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL;
+CREATE TABLE IF NOT EXISTS folders(id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL, color TEXT, sort_order DOUBLE PRECISION NOT NULL DEFAULT 0);
+ALTER TABLE phases ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS custom TEXT NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS custom_fields(id SERIAL PRIMARY KEY, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL, type TEXT NOT NULL,
+  options TEXT NOT NULL DEFAULT '{}', description TEXT, client_visible INTEGER NOT NULL DEFAULT 0, required INTEGER NOT NULL DEFAULT 0, show_in_list INTEGER NOT NULL DEFAULT 1,
+  sort_order DOUBLE PRECISION NOT NULL DEFAULT 0, created_at TEXT DEFAULT ${NOW});
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS contact_name TEXT;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS contact_email TEXT;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS contact_phone TEXT;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS client_view TEXT;
+ALTER TABLE share_links ADD COLUMN IF NOT EXISTS token_enc TEXT;
+CREATE INDEX IF NOT EXISTS ix_tasks_parent ON tasks(parent_id);
+CREATE INDEX IF NOT EXISTS ix_folders_project ON folders(project_id, sort_order);
+CREATE INDEX IF NOT EXISTS ix_custom_fields_project ON custom_fields(project_id, sort_order);
+-- v4: roles, client delivery layer (milestones, deliverables, client requests), approvals, collaboration, views, jobs
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+ALTER TABLE users ADD CONSTRAINT users_role_check CHECK(role IN('super_admin','project_manager','team_member','internal_viewer','guest'));
+ALTER TABLE users ADD COLUMN IF NOT EXISTS can_approve INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS task_types(id SERIAL PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#8B5CF6', icon TEXT, sort_order INTEGER NOT NULL DEFAULT 0, is_default INTEGER NOT NULL DEFAULT 0);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type_id INTEGER REFERENCES task_types(id) ON DELETE SET NULL;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recurrence TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recur_source_id INTEGER;
+CREATE TABLE IF NOT EXISTS task_assignees(task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY(task_id, user_id));
+CREATE TABLE IF NOT EXISTS checklist_items(id SERIAL PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+  assignee_id INTEGER REFERENCES users(id) ON DELETE SET NULL, sort_order DOUBLE PRECISION NOT NULL DEFAULT 0, created_at TEXT DEFAULT ${NOW});
+CREATE TABLE IF NOT EXISTS comments(id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+  parent_id INTEGER REFERENCES comments(id) ON DELETE CASCADE, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, body TEXT NOT NULL, mentions TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT DEFAULT ${NOW}, edited_at TEXT, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS activity(id SERIAL PRIMARY KEY, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE, task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  entity TEXT NOT NULL, entity_id INTEGER, entity_name TEXT, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '{}', created_at TEXT DEFAULT ${NOW});
+CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT, href TEXT,
+  project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE, actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL, read_at TEXT, created_at TEXT DEFAULT ${NOW});
+CREATE TABLE IF NOT EXISTS conversations(id SERIAL PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN('direct','project','group')), project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE, title TEXT,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL, created_at TEXT DEFAULT ${NOW}, last_message_at TEXT);
+CREATE TABLE IF NOT EXISTS conversation_members(conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, last_read_at TEXT, PRIMARY KEY(conversation_id, user_id));
+CREATE TABLE IF NOT EXISTS messages(id SERIAL PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  body TEXT NOT NULL, mentions TEXT NOT NULL DEFAULT '[]', created_at TEXT DEFAULT ${NOW}, edited_at TEXT);
+CREATE TABLE IF NOT EXISTS client_items(id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN('milestone','deliverable','request')),
+  name TEXT NOT NULL, description TEXT, milestone_id INTEGER REFERENCES client_items(id) ON DELETE SET NULL, phase_id INTEGER REFERENCES phases(id) ON DELETE SET NULL, department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+  sort_order DOUBLE PRECISION NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'not_started', progress DOUBLE PRECISION NOT NULL DEFAULT 0,
+  committed_date TEXT, agreed_date TEXT, actual_date TEXT,
+  published INTEGER NOT NULL DEFAULT 0, pub TEXT, published_at TEXT, created_by INTEGER REFERENCES users(id) ON DELETE SET NULL, created_at TEXT DEFAULT ${NOW});
+CREATE TABLE IF NOT EXISTS client_item_tasks(item_id INTEGER NOT NULL REFERENCES client_items(id) ON DELETE CASCADE, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, counts INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(item_id, task_id));
+CREATE TABLE IF NOT EXISTS date_history(id SERIAL PRIMARY KEY, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE, entity TEXT NOT NULL, entity_id INTEGER NOT NULL, field TEXT NOT NULL,
+  old_value TEXT, new_value TEXT, reason TEXT, agreed_by TEXT, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, created_at TEXT DEFAULT ${NOW});
+CREATE TABLE IF NOT EXISTS client_updates(id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, title TEXT NOT NULL, note TEXT, payload TEXT NOT NULL DEFAULT '{}',
+  state TEXT NOT NULL DEFAULT 'draft' CHECK(state IN('draft','pending','approved','published','rejected','archived')), created_by INTEGER REFERENCES users(id) ON DELETE SET NULL, created_at TEXT DEFAULT ${NOW},
+  submitted_at TEXT, decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL, decided_at TEXT, decision_note TEXT, publish_at TEXT, published_at TEXT, published_by INTEGER REFERENCES users(id) ON DELETE SET NULL, before TEXT);
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS client_progress DOUBLE PRECISION;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS pub_progress DOUBLE PRECISION;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS pub_progress_at TEXT;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS client_visible INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS jobs(id SERIAL PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', run_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, dedupe TEXT UNIQUE, created_at TEXT DEFAULT ${NOW}, finished_at TEXT);
+CREATE INDEX IF NOT EXISTS ix_jobs_due ON jobs(state, run_at);
+CREATE INDEX IF NOT EXISTS ix_comments_task ON comments(task_id, id);
+CREATE INDEX IF NOT EXISTS ix_activity_project ON activity(project_id, id);
+CREATE INDEX IF NOT EXISTS ix_activity_task ON activity(task_id, id);
+CREATE INDEX IF NOT EXISTS ix_notifications_user ON notifications(user_id, read_at, id);
+CREATE INDEX IF NOT EXISTS ix_messages_conv ON messages(conversation_id, id);
+CREATE INDEX IF NOT EXISTS ix_client_items_project ON client_items(project_id, sort_order);
+CREATE INDEX IF NOT EXISTS ix_client_updates_project ON client_updates(project_id, state);
+CREATE INDEX IF NOT EXISTS ix_date_history ON date_history(entity, entity_id, id);
 `;
-const SCHEMA_VERSION = '2';
+const SCHEMA_VERSION = '4';
+export const DEFAULT_TASK_TYPES = [['Task', '#8B5CF6'], ['Feature', '#22C55E'], ['Bug', '#EF4444'], ['Design', '#EC4899'], ['Content', '#F59E0B'], ['Meeting', '#60A5FA'], ['Review', '#14B8A6']];
+export const DEFAULT_DEPARTMENTS = ['Account Management', 'UI/UX Design', 'Frontend Development', 'Backend Development', 'Mobile Development', 'Quality Assurance', 'Media Production', 'Business Development'];
+/** What a client sees for a project unless the PM changes it (Client portal tab). Owners, internal notes and weights are never shown. */
+export const DEFAULT_CLIENT_VIEW = { overview: true, status: true, progress: true, phases: true, milestones: true, requests: true, minutes: true, tasks: false, percentages: true, plannedDates: true, departments: true, dependencies: false, thirdParty: false, updates: true, deliverables: true, approvals: false, customFields: true };
+
+// One-off data changes when an older database is upgraded.
+async function migrate(from) {
+  const v = Number(String(from || '0').replace(/"/g, '')) || 0;
+  if (v < 3) {
+    // Tasks only: milestones become ordinary one-day tasks (comment #6).
+    await run(`UPDATE tasks t SET status_id=COALESCE((SELECT s2.id FROM statuses s2 WHERE s2.scope='task' AND s2.category=(SELECT s1.category FROM statuses s1 WHERE s1.id=t.status_id) ORDER BY s2.sort_order LIMIT 1), t.status_id)
+      WHERE t.status_id IN (SELECT id FROM statuses WHERE scope='milestone')`);
+    await run("UPDATE tasks SET kind='task', duration=COALESCE(duration,1) WHERE kind='milestone'");
+    // A task saved with a start date but no end date broke the Gantt and was left out of progress: give it one day.
+    await run('UPDATE tasks SET planned_end=planned_start, duration=1 WHERE planned_end IS NULL AND planned_start IS NOT NULL');
+    await run('UPDATE tasks SET planned_start=planned_end, duration=1 WHERE planned_start IS NULL AND planned_end IS NOT NULL');
+    // The client view moves from each link to the project: keep what the newest link showed.
+    for (const p of await all('SELECT id FROM projects WHERE client_view IS NULL')) {
+      const l = await get('SELECT visibility FROM share_links WHERE project_id=? ORDER BY id DESC LIMIT 1', p.id);
+      const old = json(l?.visibility, null); const view = old ? { ...Object.fromEntries(Object.keys(DEFAULT_CLIENT_VIEW).map((k) => [k, false])), ...old, tasks: !!(old.tasks || old.milestones), departments: !!(old.tasks || old.milestones) } : DEFAULT_CLIENT_VIEW;
+      delete view.milestones; await run('UPDATE projects SET client_view=? WHERE id=?', JSON.stringify(view), p.id);
+    }
+  }
+  if (v < 4) { // existing projects: the new client sections are switched on; owners' tasks become multi-assignee rows
+    await run("UPDATE projects SET client_view = (client_view::jsonb || '{\"milestones\":true,\"requests\":true,\"minutes\":true}'::jsonb)::text WHERE client_view IS NOT NULL");
+    await run('INSERT INTO task_assignees(task_id,user_id) SELECT id, owner_id FROM tasks WHERE owner_id IS NOT NULL ON CONFLICT DO NOTHING');
+    await run("UPDATE users SET can_approve=1 WHERE role='super_admin'");
+  }
+}
 
 export const getSetting = async (k, d) => json((await get('SELECT value FROM settings WHERE key=?', k))?.value, d);
 export const setSetting = (k, v) => run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', k, JSON.stringify(v));
@@ -148,6 +245,7 @@ export function init() {
     const ver = await driver.query("SELECT value FROM settings WHERE key='schema_version'").then((r) => r.rows[0]?.value, () => null);
     if (ver !== JSON.stringify(SCHEMA_VERSION)) await driver.exec(`BEGIN; SELECT pg_advisory_xact_lock(727001);\n${SCHEMA}\nCOMMIT;`); // one cold start migrates at a time
     await seed();
+    if (ver !== JSON.stringify(SCHEMA_VERSION)) await tx(async () => { await get('SELECT pg_advisory_xact_lock(727003)'); await migrate(ver); });
     if (ver !== JSON.stringify(SCHEMA_VERSION)) await setSetting('schema_version', SCHEMA_VERSION);
   });
   ready.catch(() => { ready = null; });
@@ -169,6 +267,8 @@ export async function seed() {
       const base = [['Not Started', '#737373', 'not_started', 1], ['In Progress', '#8B5CF6', 'active', 0], ['On Hold', '#60A5FA', 'on_hold', 0], ['Completed', '#22C55E', 'done', 0], ['Cancelled', '#555555', 'cancelled', 0]];
       for (const scope of ['project', 'phase', 'milestone', 'task']) for (const [i, [n, c, cat, def]] of base.entries()) await run('INSERT INTO statuses(scope,name,color,category,sort_order,is_default) VALUES(?,?,?,?,?,?)', scope, n, c, cat, i, def);
     }
+    if (!(await get('SELECT 1 FROM task_types LIMIT 1'))) for (const [i, [n, c]] of DEFAULT_TASK_TYPES.entries()) await run('INSERT INTO task_types(name,color,sort_order,is_default) VALUES(?,?,?,?)', n, c, i, i === 0 ? 1 : 0);
+    if (!(await get('SELECT 1 FROM departments LIMIT 1'))) for (const [i, n] of DEFAULT_DEPARTMENTS.entries()) await run('INSERT INTO departments(name,sort_order) VALUES(?,?)', n, i);
     if (!(await getSetting('thresholds'))) await setSetting('thresholds', { atRisk: 0.1, delayed: 0.25 });
     const tpl = path.join(ASSET_DIR, 'default-template.xlsx');
     if (!(await get('SELECT 1 FROM excel_templates WHERE is_default=1')) && fs.existsSync(tpl)) {
@@ -182,10 +282,5 @@ export async function seed() {
 export const filterAsync = async (arr, fn) => { const keep = await Promise.all(arr.map(fn)); return arr.filter((_, i) => keep[i]); };
 export const mapAsync = (arr, fn) => Promise.all(arr.map(fn));
 
-// ---- binary storage (in the database: no disk needed on serverless hosts). Keys look like "db:<id>". ----
-export async function saveBlob(buf) { return `db:${(await run('INSERT INTO blobs(data) VALUES(?)', Buffer.from(buf))).id}`; }
-export async function readBlob(key) {
-  if (String(key).startsWith('db:')) { const r = await get('SELECT data FROM blobs WHERE id=?', Number(key.slice(3))); if (!r) throw Object.assign(new Error('Stored file missing'), { status: 404 }); return r.data; }
-  return fs.readFileSync(key); // legacy path from a disk-based install
-}
-export async function removeBlob(key) { if (String(key).startsWith('db:')) await run('DELETE FROM blobs WHERE id=?', Number(key.slice(3))); }
+// ---- binary storage: delegated to the storage adapter (database today; disk or S3-compatible storage later — see lib/storage.js) ----
+export { saveBlob, readBlob, removeBlob } from './storage.js';

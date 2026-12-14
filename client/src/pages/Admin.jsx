@@ -1,8 +1,11 @@
 import { useState, useEffect } from 'react';
-import { useApp, useLoad, Modal, Field, Empty, Icon, act, fmt, initials, HEALTH } from '../ui.jsx';
+import { useApp, useLoad, Modal, Field, Empty, Icon, act, fmt, fmtDT, toast, initials, HEALTH } from '../ui.jsx';
 import { get, post, patch, put, del, upload } from '../api.js';
+import { CustomFieldsManager } from './ProjectDetail.jsx';
 
-const ROLES = { super_admin: ['Super Admin', 'Full system access, user management and settings'], project_manager: ['Project Manager', 'Manages assigned projects and their meeting minutes; sees all projects'], internal_viewer: ['Internal Viewer', 'Read-only access to projects they are added to (finalized minutes only)'] };
+const ROLES = { super_admin: ['Super Admin', 'Full access, users and settings; approves client updates'], project_manager: ['Project Manager', 'Manages assigned projects; sees all projects. Can be given the right to approve client updates'],
+  team_member: ['Team Member', 'Works on tasks in projects they are added to or assigned in: edit tasks, checklists, comments, messages'], internal_viewer: ['Internal Viewer', 'Read-only access to projects they are added to (finalized minutes only)'],
+  guest: ['Guest', 'External collaborator (freelancer, partner): sees projects they are added to and can comment; never edits'] };
 
 // ---------------- Users ----------------
 export function Users() {
@@ -10,32 +13,35 @@ export function Users() {
   const rows = (d.data || []).filter((u) => !q || `${u.name} ${u.email}`.toLowerCase().includes(q.toLowerCase()));
   return <div className="page">
     <div className="page-head"><div><h1>User Management</h1><p>Internal accounts and roles. Clients never get accounts — they use secure read-only project links.</p></div><button className="btn primary right" onClick={() => setM({})}><Icon n="plus" s={16} /> New user</button></div>
-    <div className="grid g3" style={{ marginBottom: 16 }}>{Object.entries(ROLES).map(([k, [l, desc]]) => <div key={k} className="card card-b"><div className="row"><b>{l}</b><span className="chip plain right" style={{ '--c': 'var(--accent)' }}>{(d.data || []).filter((u) => u.role === k && u.active).length}</span></div><div className="small muted" style={{ marginTop: 4 }}>{desc}</div></div>)}</div>
+    <div className="grid g5" style={{ marginBottom: 16 }}>{Object.entries(ROLES).map(([k, [l, desc]]) => <div key={k} className="card card-b"><div className="row"><b>{l}</b><span className="chip plain right" style={{ '--c': 'var(--accent)' }}>{(d.data || []).filter((u) => u.role === k && u.active).length}</span></div><div className="small muted" style={{ marginTop: 4 }}>{desc}</div></div>)}</div>
     <div className="filters"><input type="search" placeholder="Search name or email…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search users" /></div>
     <div className="card scroll-x"><table className="t"><thead><tr><th>User</th><th>Role</th><th>Status</th><th /></tr></thead><tbody>
       {rows.map((u) => <tr key={u.id} className="hover" onClick={() => setM(u)}><td><div className="row"><span className="avatar" style={{ width: 30, height: 30, fontSize: 12, opacity: u.active ? 1 : 0.4 }}>{initials(u.name)}</span><div><b>{u.name}</b>{u.id === user.id && <span className="small muted"> (you)</span>}<div className="small muted">{u.email}</div></div></div></td>
-        <td>{ROLES[u.role][0]}</td><td><span className="chip" style={{ '--c': u.active ? 'var(--green)' : 'var(--grey)' }}>{u.active ? 'Active' : 'Deactivated'}</span></td><td><button className="btn sm">Edit</button></td></tr>)}
+        <td>{ROLES[u.role]?.[0]}{u.role === 'project_manager' && u.can_approve && <span className="chip plain" style={{ '--c': 'var(--green)', marginLeft: 6 }}>Approver</span>}</td><td><span className="chip" style={{ '--c': u.active ? 'var(--green)' : 'var(--grey)' }}>{u.active ? 'Active' : 'Deactivated'}</span></td><td><button className="btn sm">Edit</button></td></tr>)}
     </tbody></table>{d.data && !rows.length && <Empty>No users found.</Empty>}</div>
     {m && <UserForm u={m} self={m.id === user.id} onClose={() => setM(null)} onSaved={() => { d.reload(); reloadLists(); }} />}
   </div>;
 }
 function UserForm({ u, self, onClose, onSaved }) {
-  const isNew = !u.id; const [f, setF] = useState({ name: u.name || '', email: u.email || '', role: u.role || 'project_manager', active: u.active ?? true, password: '' }); const s = (k) => (e) => setF({ ...f, [k]: e.target.value });
-  const save = async () => { const body = isNew ? f : { name: f.name, role: f.role, active: f.active, ...(f.password ? { password: f.password } : {}) }; const r = await act(() => (isNew ? post('/api/users', body) : patch(`/api/users/${u.id}`, body)), isNew ? 'User created' : 'User updated'); if (r) { onSaved(); onClose(); } };
+  const { departments } = useApp();
+  const isNew = !u.id; const [f, setF] = useState({ name: u.name || '', email: u.email || '', role: u.role || 'project_manager', active: u.active ?? true, password: '', department_id: u.department_id || '', can_approve: !!u.can_approve && u.role !== 'super_admin' }); const s = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  const save = async () => { const body = isNew ? { ...f, department_id: f.department_id || null } : { name: f.name, role: f.role, active: f.active, department_id: f.department_id || null, can_approve: f.can_approve, ...(f.password ? { password: f.password } : {}) }; const r = await act(() => (isNew ? post('/api/users', body) : patch(`/api/users/${u.id}`, body)), isNew ? 'User created' : 'User updated'); if (r) { onSaved(); onClose(); } };
   return <Modal title={isNew ? 'New user' : `Edit ${u.name}`} onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={save} disabled={!f.name || !f.email || (isNew && f.password.length < 10) || (f.password && f.password.length < 10)}>Save</button></>}>
     <div className="col"><div className="grid g2"><Field label="Full name"><input type="text" value={f.name} onChange={s('name')} autoFocus /></Field><Field label="Email"><input type="email" value={f.email} onChange={s('email')} disabled={!isNew} /></Field></div>
+      <Field label="Department" hint="New tasks owned by this person default to this department (what clients see)"><select value={f.department_id} onChange={s('department_id')}><option value="">—</option>{departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></Field>
       <Field label="Role"><div className="col gap-s">{Object.entries(ROLES).map(([k, [l, desc]]) => <label key={k} className="panel" style={{ display: 'flex', gap: 10, padding: 10, cursor: self ? 'not-allowed' : 'pointer', borderColor: f.role === k ? 'var(--accent)' : undefined }}><input type="radio" name="role" checked={f.role === k} disabled={self && k !== 'super_admin'} onChange={() => setF({ ...f, role: k })} /><div><b style={{ color: 'var(--text)' }}>{l}</b><div className="small muted" style={{ fontWeight: 400 }}>{desc}</div></div></label>)}</div></Field>
+      {f.role === 'project_manager' && <label className="check"><input type="checkbox" checked={f.can_approve} onChange={(e) => setF({ ...f, can_approve: e.target.checked })} /> Can approve and publish client updates (including their own)</label>}
       <Field label={isNew ? 'Initial password' : 'Reset password'} hint={isNew ? 'At least 10 characters — share it securely; the user can change it from their menu' : 'Leave empty to keep the current password'}><input type="password" value={f.password} onChange={s('password')} autoComplete="new-password" /></Field>
       {!isNew && <label className="check"><input type="checkbox" checked={f.active} disabled={self} onChange={(e) => setF({ ...f, active: e.target.checked })} /> Account active {self && <span className="small muted">(you cannot deactivate yourself)</span>}</label>}</div></Modal>;
 }
 
 // ---------------- Settings ----------------
-const STABS = [['statuses', 'Statuses'], ['calendars', 'Working calendars'], ['health', 'Health rules'], ['templates', 'Templates']];
+const STABS = [['statuses', 'Statuses'], ['types', 'Task types'], ['departments', 'Departments'], ['fields', 'Custom fields'], ['calendars', 'Working calendars'], ['health', 'Health rules'], ['templates', 'Templates'], ['system', 'Jobs & storage'], ['sample', 'Sample data']];
 export function Settings() {
   const [tab, setTab] = useState('statuses');
   return <div className="page"><div className="page-head"><div><h1>Settings</h1><p>Configuration used consistently across the portal, Gantt, reports and client links.</p></div></div>
     <nav className="tabs">{STABS.map(([k, l]) => <a key={k} href="#" className={tab === k ? 'on' : ''} onClick={(e) => { e.preventDefault(); setTab(k); }}>{l}</a>)}</nav>
-    {tab === 'statuses' && <Statuses />}{tab === 'calendars' && <Calendars />}{tab === 'health' && <Health />}{tab === 'templates' && <Templates />}</div>;
+    {tab === 'statuses' && <Statuses />}{tab === 'departments' && <Departments />}{tab === 'fields' && <div className="card card-b"><h2 style={{ marginTop: 0 }}>Workspace custom fields</h2><CustomFieldsManager workspace /></div>}{tab === 'sample' && <SampleData />}{tab === 'types' && <TaskTypes />}{tab === 'system' && <SystemTab />}{tab === 'calendars' && <Calendars />}{tab === 'health' && <Health />}{tab === 'templates' && <Templates />}</div>;
 }
 
 const CATS = { not_started: 'Not started', active: 'Active / in progress', on_hold: 'On hold', done: 'Done (counts as 100%)', cancelled: 'Cancelled' };
@@ -44,7 +50,7 @@ function Statuses() {
   const list = statuses.filter((s) => s.scope === scope);
   const run = async (fn, ok) => { if ((await act(fn, ok)) !== undefined) reloadLists(); };
   const move = (i, dir) => { const ids = list.map((s) => s.id); const j = i + dir; if (j < 0 || j >= ids.length) return; [ids[i], ids[j]] = [ids[j], ids[i]]; run(() => post('/api/statuses/reorder', { ids })); };
-  return <div className="grid g-side"><div className="card"><div className="card-h"><h2>Statuses</h2><div className="seg right">{['project', 'phase', 'milestone', 'task'].map((k) => <button key={k} className={scope === k ? 'on' : ''} onClick={() => setScope(k)} style={{ textTransform: 'capitalize' }}>{k}</button>)}</div></div>
+  return <div className="grid g-side"><div className="card"><div className="card-h"><h2>Statuses</h2><div className="seg right">{['project', 'phase', 'task'].map((k) => <button key={k} className={scope === k ? 'on' : ''} onClick={() => setScope(k)} style={{ textTransform: 'capitalize' }}>{k}</button>)}</div></div>
     <div className="scroll-x"><table className="t"><thead><tr><th>Order</th><th>Colour</th><th>Name</th><th>Category</th><th>Default</th><th /></tr></thead><tbody>
       {list.map((s, i) => <tr key={s.id}><td className="nowrap"><button className="btn icon sm ghost" onClick={() => move(i, -1)} aria-label="Move up"><Icon n="up" s={14} /></button><button className="btn icon sm ghost" onClick={() => move(i, 1)} aria-label="Move down"><Icon n="down" s={14} /></button></td>
         <td><input type="color" value={s.color} onChange={(e) => run(() => patch(`/api/statuses/${s.id}`, { color: e.target.value }))} aria-label={`Colour for ${s.name}`} style={{ width: 40, height: 30, border: 0, background: 'none', padding: 0, cursor: 'pointer' }} /></td>
@@ -114,5 +120,59 @@ function Templates() {
       <div><b>Block placeholders</b> <span className="muted">(put each on its own line)</span><div className="chips" style={{ marginTop: 6 }}>{BLK.map((p) => <code key={p} className="tag">{`{{${p}}}`}</code>)}</div></div>
       <div><b>Optional lines</b> — add <code className="tag">{`{{?key}}`}</code> anywhere in a paragraph to show it only when that field or block has content (e.g. <code>{`{{?decisions}}Decisions:`}</code>).</div>
       <span className="muted">The built-in template reproduces the Trendlix minutes format: logo and date, “‹Client code› Minutes of Meeting “N””, Attendees, Key points discussed. Download it, adjust it in Word and upload it to make changes.</span></div></div>
+  </div>;
+}
+
+// ---------------- Departments ----------------
+function Departments() {
+  const { departments, reloadLists } = useApp(); const [n, setN] = useState({ name: '', client_label: '' });
+  const run = async (fn, ok) => { if ((await act(fn, ok)) !== undefined) reloadLists(); };
+  return <div className="grid g-side"><div className="card"><div className="card-h"><h2>Departments</h2></div><table className="t"><thead><tr><th>Department</th><th>Client sees</th><th>People</th><th>Active</th><th /></tr></thead><tbody>
+    {departments.map((d) => <tr key={d.id}><td><input type="text" defaultValue={d.name} key={d.name} onBlur={(e) => e.target.value.trim() && e.target.value !== d.name && run(() => patch(`/api/departments/${d.id}`, { name: e.target.value }), 'Renamed')} aria-label="Department name" /></td>
+      <td><input type="text" defaultValue={d.client_label || ''} key={`c${d.client_label}`} placeholder={d.name} onBlur={(e) => e.target.value !== (d.client_label || '') && run(() => patch(`/api/departments/${d.id}`, { client_label: e.target.value }), 'Saved')} aria-label="Name shown to clients" /></td>
+      <td className="mono">{d.user_count}</td><td><input type="checkbox" checked={d.active} onChange={(e) => run(() => patch(`/api/departments/${d.id}`, { active: e.target.checked }))} aria-label="Active" /></td>
+      <td><button className="btn icon sm ghost danger" onClick={() => confirm(`Delete “${d.name}”?`) && run(() => del(`/api/departments/${d.id}`), 'Department deleted')} aria-label="Delete"><Icon n="trash" s={15} /></button></td></tr>)}</tbody></table>
+    <div className="card-b row wrap" style={{ borderTop: '1px solid var(--line-2)' }}><input type="text" placeholder="New department" value={n.name} onChange={(e) => setN({ ...n, name: e.target.value })} style={{ width: 220 }} /><input type="text" placeholder="Name shown to clients (optional)" value={n.client_label} onChange={(e) => setN({ ...n, client_label: e.target.value })} style={{ width: 260 }} />
+      <button className="btn primary" disabled={!n.name.trim()} onClick={async () => { if ((await act(() => post('/api/departments', n), 'Department added')) !== undefined) { setN({ name: '', client_label: '' }); reloadLists(); } }}><Icon n="plus" s={15} /> Add</button></div></div>
+    <div className="card card-b col small"><h3>Owner vs department</h3><p className="soft" style={{ margin: 0 }}>Each task has an <b>owner</b> (the team member doing it) and a <b>department</b>. Your team sees both. Clients only ever see the department — or the “client sees” name you set here, e.g. “Design team”.</p>
+      <p className="soft" style={{ margin: 0 }}>Give each user a department under User Management: their new tasks default to it.</p></div></div>;
+}
+
+// ---------------- Sample data ----------------
+function SampleData() {
+  const [busy, setBusy] = useState(false); const [res, setRes] = useState(null);
+  return <div className="card card-b col" style={{ maxWidth: 720 }}><h2 style={{ marginTop: 0 }}>Load the Elite Home sample project</h2>
+    <p className="soft" style={{ margin: 0 }}>Creates the client <b>Elite Home</b> and imports the project from the reference timeline workbook (Elite Home Website – Custom Coding: 3 phases, 12 tasks with real planned and actual dates). It also adds a folder, subtasks, departments, three custom fields, a client update, a kick-off meeting with minutes, and a pinned note and to-dos for you — so every screen can be tested. Nothing existing is changed; you can archive the sample project afterwards.</p>
+    <div><button className="btn primary" disabled={busy} onClick={async () => { setBusy(true); const r = await act(() => post('/api/admin/sample-data'), 'Sample project created'); setBusy(false); if (r) setRes(r); }}>{busy ? 'Loading…' : 'Load sample data'}</button></div>
+    {res && <div className="alert">Done — <a href={`#/projects/${res.project_id}/structure`}>open the sample project</a> ({res.tasks} tasks imported).</div>}</div>;
+}
+
+// ---------------- Task types ----------------
+function TaskTypes() {
+  const { taskTypes, reloadLists } = useApp(); const [n, setN] = useState({ name: '', color: '#8B5CF6' });
+  const run = async (fn, ok) => { if ((await act(fn, ok)) !== undefined) reloadLists(); };
+  return <div className="grid g-side"><div className="card"><div className="card-h"><h2>Task types</h2></div><table className="t"><thead><tr><th>Type</th><th>Colour</th><th>Default</th><th /></tr></thead><tbody>
+    {taskTypes.map((t) => <tr key={t.id}><td><input type="text" defaultValue={t.name} key={t.name} onBlur={(e) => e.target.value.trim() && e.target.value !== t.name && run(() => patch(`/api/task-types/${t.id}`, { name: e.target.value }), 'Renamed')} aria-label="Type name" /></td>
+      <td><input type="color" value={t.color} onChange={(e) => run(() => patch(`/api/task-types/${t.id}`, { color: e.target.value }))} aria-label="Colour" style={{ width: 44, height: 30, padding: 0, border: 0, background: 'none' }} /></td>
+      <td><input type="radio" name="dflt" checked={!!t.is_default} onChange={() => run(() => patch(`/api/task-types/${t.id}`, { is_default: true }), 'Default type set')} aria-label="Default" /></td>
+      <td>{!t.is_default && <button className="btn icon sm ghost danger" onClick={() => confirm(`Delete “${t.name}”? Tasks of this type keep working without a type.`) && run(() => del(`/api/task-types/${t.id}`), 'Deleted')} aria-label="Delete"><Icon n="trash" s={15} /></button>}</td></tr>)}</tbody></table>
+    <div className="card-b row" style={{ borderTop: '1px solid var(--line-2)' }}><input type="text" placeholder="New type, e.g. Research" value={n.name} onChange={(e) => setN({ ...n, name: e.target.value })} style={{ width: 240 }} /><input type="color" value={n.color} onChange={(e) => setN({ ...n, color: e.target.value })} style={{ width: 44, height: 34, padding: 0, border: 0, background: 'none' }} aria-label="Colour" />
+      <button className="btn primary" disabled={!n.name.trim()} onClick={async () => { if ((await act(() => post('/api/task-types', n), 'Type added')) !== undefined) { setN({ name: '', color: '#8B5CF6' }); reloadLists(); } }}><Icon n="plus" s={15} /> Add</button></div></div>
+    <div className="card card-b small soft">Task types label work (bug, design, content…) on every view and can be used as a filter on the Board, Calendar and Timeline. New tasks get the default type.</div></div>;
+}
+
+// ---------------- Jobs & storage ----------------
+function SystemTab() {
+  const d = useLoad(() => get('/api/jobs'), []); const x = d.data;
+  return <div className="grid g2">
+    <div className="card"><div className="card-h"><h2>Background jobs</h2><button className="btn sm right" onClick={async () => { const r = await act(() => post('/api/jobs/run')); if (r) { toast(`Ran ${r.ran} job(s)${r.failed ? `, ${r.failed} failed` : ''}`); d.reload(); } }}>Run due jobs now</button></div>
+      <div className="card-b col small"><div className="soft">Scheduled publishing of client updates, due-date and overdue reminders, client-date reminders and recurring tasks run here. On Vercel they run from the app's once-a-minute notification check and from Vercel Cron; on your own server the Node process runs them every minute.</div>
+        {x && <div className="row wrap">{Object.entries(x.stats).map(([k, n]) => <span key={k} className="chip plain" style={{ '--c': k === 'failed' ? 'var(--red)' : 'var(--accent)' }}>{k}: {n}</span>)}<span className="chip plain" style={{ '--c': x.cron_secret_set ? 'var(--green)' : 'var(--amber)' }}>CRON_SECRET {x.cron_secret_set ? 'set' : 'not set'}</span></div>}
+        <table className="t compact"><thead><tr><th>Job</th><th>State</th><th>Runs at</th><th>Tries</th></tr></thead><tbody>{(x?.recent || []).map((j) => <tr key={j.id}><td>{j.kind}</td><td>{j.state}{j.last_error && <div className="small" style={{ color: 'var(--red)' }}>{j.last_error}</div>}</td><td className="small nowrap">{fmtDT(j.run_at)}</td><td className="mono">{j.attempts}</td></tr>)}</tbody></table></div></div>
+    <div className="card"><div className="card-h"><h2>File storage</h2></div><div className="card-b col small">{x && <div>Current driver: <b>{x.storage.driver}</b>{x.storage.direct_upload ? ' · direct browser uploads enabled' : ''}</div>}
+      <div className="soft">Files are stored in the database today, so nothing else is needed on Vercel (uploads up to 4 MB). When your server or bucket is ready, set these environment variables and redeploy — existing files keep working:</div>
+      <pre className="mono" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{`STORAGE_DRIVER=disk   STORAGE_DIR=/var/trendlix/files
+# or any S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, DigitalOcean Spaces)
+STORAGE_DRIVER=s3  S3_BUCKET=…  S3_REGION=…  S3_ACCESS_KEY_ID=…  S3_SECRET_ACCESS_KEY=…  S3_ENDPOINT=(optional)`}</pre></div></div>
   </div>;
 }

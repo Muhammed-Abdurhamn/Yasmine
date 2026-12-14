@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
+import { createContext, useContext, useEffect, useState, useCallback, useRef, Component } from 'react';
 
 export const AppCtx = createContext(null);
 export const useApp = () => useContext(AppCtx);
@@ -23,7 +23,9 @@ export function useTheme() {
 export const PARTY = { trendlix: 'Trendlix', client: 'Client', third_party: 'Third party', joint: 'Joint' };
 export const pct = (v) => `${Math.round((Number(v) || 0) * 100)}%`;
 export const fmt = (d) => (d ? new Date(d.length > 10 ? d : d + 'T00:00:00Z').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: d.length > 10 ? undefined : 'UTC' }) : '—');
-export const fmtDT = (d) => (d ? new Date(d).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
+// Database timestamps are UTC 'YYYY-MM-DD HH:MM:SS'; meeting times are local wall-clock 'YYYY-MM-DDTHH:MM'.
+export const asDate = (d) => new Date(typeof d === 'string' && /^\d{4}-\d\d-\d\d \d\d:\d\d(:\d\d)?$/.test(d) ? d.replace(' ', 'T') + 'Z' : d);
+export const fmtDT = (d) => (d ? asDate(d).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
 export const todayISO = () => new Date().toISOString().slice(0, 10);
 
 const PATHS = {
@@ -35,7 +37,7 @@ const PATHS = {
   search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4', bell: 'M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4', sun: 'M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4', moon: 'M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z',
   pin: 'M9 4h6l-1 6 3 3H7l3-3zM12 13v8', list: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01', board: 'M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z', logout: 'M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10', key: 'M15 7a4 4 0 1 1-3.9 5H8v3H5v-3H3V9h8.1A4 4 0 0 1 15 7z',
   play: 'M7 4l13 8-13 8z', clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2', alert: 'M12 3l10 18H2zM12 10v4M12 17h.01', calendar: 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4', bolt: 'M13 2L4 14h7l-1 8 9-12h-7z', folder: 'M3 7h6l2 2h10v10H3z', flag: 'M5 21V4h11l-2 4 2 4H5',
-  checkSquare: 'M4 4h16v16H4zM8 12l3 3 5-6', paperclip: 'M20 11l-8.5 8.5a5 5 0 0 1-7-7L13 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L14 7', bold: 'M7 4h6a4 4 0 0 1 0 8H7zM7 12h7a4 4 0 0 1 0 8H7z', italic: 'M10 4h8M6 20h8M14 4l-4 16', underline: 'M7 4v7a5 5 0 0 0 10 0V4M5 20h14',
+  checkSquare: 'M4 4h16v16H4zM8 12l3 3 5-6', inbox: 'M4 13l3-8h10l3 8M4 13v6h16v-6M4 13h5l1 2h4l1-2h5', msg: 'M4 5h16v11H8l-4 4z', repeat: 'M17 2l3 3-3 3M4 11V9a4 4 0 0 1 4-4h12M7 22l-3-3 3-3M20 13v2a4 4 0 0 1-4 4H4', pulse: 'M3 12h4l3-8 4 16 3-8h4', team: 'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 20a6 6 0 0 1 12 0M17 11a3 3 0 1 0 0-6M21 20a6 6 0 0 0-4-5.6', send: 'M4 12l16-8-6 16-2-7z', timeline: 'M4 6h9M8 12h12M4 18h7', grip: 'M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01', sub: 'M6 4v9a3 3 0 0 0 3 3h9M15 13l3 3-3 3', fields: 'M4 6h16M4 12h10M4 18h7M18 15v6M15 18h6', ext: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', share: 'M8 12h8M12 8l4 4-4 4M4 4v16h16', paperclip: 'M20 11l-8.5 8.5a5 5 0 0 1-7-7L13 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L14 7', bold: 'M7 4h6a4 4 0 0 1 0 8H7zM7 12h7a4 4 0 0 1 0 8H7z', italic: 'M10 4h8M6 20h8M14 4l-4 16', underline: 'M7 4v7a5 5 0 0 0 10 0V4M5 20h14',
   ul: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01', ol: 'M10 6h11M10 12h11M10 18h11M4 4v4M3 18h3l-3 3h3M3 11l2-1v4', alignL: 'M4 6h16M4 10h10M4 14h16M4 18h10', alignC: 'M4 6h16M7 10h10M4 14h16M7 18h10', alignR: 'M4 6h16M10 10h10M4 14h16M10 18h10', table: 'M3 4h18v16H3zM3 10h18M3 15h18M9 4v16M15 4v16', undo: 'M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3', redo: 'M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3', quote: 'M7 7h4v4H7zM7 11c0 3-1 5-3 6M15 7h4v4h-4zM15 11c0 3-1 5-3 6', more: 'M5 12h.01M12 12h.01M19 12h.01', star: 'M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z', approve: 'M9 12l2 2 4-4M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z',
 };
 export function Icon({ n, s = 17, sw = 1.8 }) {
@@ -97,3 +99,76 @@ export function useRoute() {
 }
 export const go = (p) => { location.hash = p; };
 export const copyText = async (t) => { try { await navigator.clipboard.writeText(t); toast('Copied to clipboard'); } catch { toast('Copy failed – select and copy manually', true); } };
+
+// ---- validation (same rules as the server) ----
+export const isEmail = (v) => !v || /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[A-Za-z]{2,}$/.test(String(v).trim());
+export const isPhone = (v) => { if (!v) return true; const s = String(v).trim(); if (!/^\+?[\d\s\-().]+$/.test(s)) return false; const n = s.replace(/\D/g, '').length; return n >= 7 && n <= 15; };
+export const emailError = (v) => (isEmail(v) ? '' : 'Enter a valid email address, e.g. name@company.com');
+export const phoneError = (v) => (isPhone(v) ? '' : 'Use digits only (7–15), with an optional leading + — e.g. +20 100 123 4567');
+/** A form field with an inline error message under the input. */
+export const VField = ({ label, hint, error, children }) => <label className={'f' + (error ? ' invalid' : '')}>{label}{hint && !error && <span className="h">{hint}</span>}{children}{error && <span className="ferr" role="alert">{error}</span>}</label>;
+
+// ---- links: every name in the app opens its own page ----
+export const href = {
+  project: (pid, tab = '') => `#/projects/${pid}${tab ? `/${tab}` : ''}`,
+  task: (pid, tid) => `#/projects/${pid}/structure?task=${tid}`,
+  phase: (pid, phid) => `#/projects/${pid}/structure?phase=${phid}`,
+  folder: (pid, fid) => `#/projects/${pid}/structure?folder=${fid}`,
+  client: (cid) => `#/clients/${cid}`, meeting: (mid) => `#/meetings/${mid}`,
+};
+/** Clickable name that does not trigger the row's own click handler. */
+export const NameLink = ({ to, children, className = '', title }) => <a href={to} className={'name-link ' + className} title={title} onClick={(e) => e.stopPropagation()}>{children}</a>;
+
+// ---- error boundary: one broken screen shows a message instead of blanking the whole app ----
+export class ErrorBoundary extends Component {
+  constructor(p) { super(p); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error, info) { console.error('Screen error', error, info?.componentStack); }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return <div className="page"><div className="card card-b" style={{ maxWidth: 640 }}><h2 style={{ marginTop: 0 }}>This screen could not be shown</h2>
+      <p className="soft">Something in this page's data could not be displayed. The rest of the portal still works — use the menu to continue, or try again.</p>
+      <div className="small muted mono" style={{ margin: '8px 0 14px' }}>{String(this.state.error?.message || this.state.error)}</div>
+      <div className="row"><button className="btn primary" onClick={() => this.setState({ error: null })}>Try again</button><a className="btn" href="#/dashboard">Go to dashboard</a></div></div></div>;
+  }
+}
+
+// ---- people, mentions, task types ----
+export const Avatar = ({ name = '', size = 24, title }) => <span className="av" title={title || name} style={{ width: size, height: size, fontSize: size * 0.42 }}>{initials(name) || '?'}</span>;
+export const Avatars = ({ ids = [], users = [], max = 3, size = 22 }) => { const list = ids.map((id) => users.find((u) => u.id === id)).filter(Boolean);
+  return <span className="avs">{list.slice(0, max).map((u) => <Avatar key={u.id} name={u.name} size={size} />)}{list.length > max && <span className="av more" style={{ width: size, height: size, fontSize: size * 0.4 }} title={list.slice(max).map((u) => u.name).join(', ')}>+{list.length - max}</span>}</span>; };
+export const TypeChip = ({ id, types = [] }) => { const t = types.find((x) => x.id === id); return t ? <span className="typechip" style={{ '--c': t.color }}>{t.name}</span> : null; };
+/** Text with @[Name](user:12) mention tokens shown as highlighted names. */
+export function MentionText({ text = '' }) {
+  const parts = []; let last = 0; const re = /@\[([^\]]{1,80})\]\(user:(\d+)\)/g; let m;
+  while ((m = re.exec(text))) { if (m.index > last) parts.push(text.slice(last, m.index)); parts.push(<span key={m.index} className="mention">@{m[1]}</span>); last = m.index + m[0].length; }
+  if (last < text.length) parts.push(text.slice(last)); return <span style={{ whiteSpace: 'pre-wrap' }}>{parts}</span>;
+}
+/** Textarea with @mention suggestions: type @ and a name, pick with Enter/Tab or click. Enter alone sends when onSend is given (Shift+Enter = new line). */
+export function MentionInput({ value, onChange, users = [], placeholder, onSend, rows = 2, autoFocus, disabled }) {
+  const ref = useRef(null); const [q, setQ] = useState(null); const [sel, setSel] = useState(0);
+  const matches = q == null ? [] : users.filter((u) => u.name.toLowerCase().includes(q.toLowerCase())).slice(0, 6);
+  const scan = (v, pos) => { const before = v.slice(0, pos); const m = /(^|\s)@([\w\u0600-\u06FF .'-]{0,30})$/.exec(before); setQ(m ? m[2] : null); setSel(0); };
+  const pick = (u) => { const el = ref.current; const pos = el.selectionStart; const before = value.slice(0, pos).replace(/@([\w\u0600-\u06FF .'-]{0,30})$/, `@[${u.name}](user:${u.id}) `); const next = before + value.slice(pos); onChange(next); setQ(null);
+    requestAnimationFrame(() => { el.focus(); el.selectionStart = el.selectionEnd = before.length; }); };
+  return <div className="mention-box"><textarea ref={ref} rows={rows} value={value} placeholder={placeholder} autoFocus={autoFocus} disabled={disabled}
+    onChange={(e) => { onChange(e.target.value); scan(e.target.value, e.target.selectionStart); }}
+    onKeyDown={(e) => { if (matches.length) { if (e.key === 'ArrowDown') { e.preventDefault(); setSel((sel + 1) % matches.length); return; } if (e.key === 'ArrowUp') { e.preventDefault(); setSel((sel - 1 + matches.length) % matches.length); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(matches[sel]); return; } if (e.key === 'Escape') { setQ(null); return; } }
+      if (onSend && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); onSend(); } }} />
+    {matches.length > 0 && <div className="mention-pop" role="listbox">{matches.map((u, i) => <button type="button" key={u.id} className={i === sel ? 'on' : ''} onMouseDown={(e) => { e.preventDefault(); pick(u); }}><Avatar name={u.name} size={20} />{u.name}</button>)}</div>}
+    <div className="small muted" style={{ marginTop: 4 }}>Type @ to mention someone{onSend ? ' · Enter to send, Shift+Enter for a new line' : ''}</div></div>;
+}
+/** Run fn every ms while the tab is visible (and once when it becomes visible again). */
+export function usePoll(fn, ms, deps = []) {
+  useEffect(() => { let alive = true; const run = () => { if (alive && document.visibilityState === 'visible') fn(); };
+    const t = setInterval(run, ms); const v = () => document.visibilityState === 'visible' && run(); document.addEventListener('visibilitychange', v);
+    return () => { alive = false; clearInterval(t); document.removeEventListener('visibilitychange', v); }; }, deps); // eslint-disable-line
+}
+export const ITEM_STATUS = { not_started: ['Not started', 'var(--grey)'], in_progress: ['In progress', 'var(--purple)'], awaiting_client: ['Waiting for client', 'var(--blue)'], on_hold: ['On hold', 'var(--amber)'], completed: ['Completed', 'var(--green)'],
+  open: ['Open', 'var(--amber)'], received: ['Received', 'var(--blue)'], closed: ['Closed', 'var(--green)'] };
+export const ItemStatus = ({ s }) => { const m = ITEM_STATUS[s] || [s, 'var(--grey)']; return <span className="chip" style={{ '--c': m[1] }}>{m[0]}</span>; };
+export const UPDATE_STATE = { draft: ['Draft', 'var(--grey)'], pending: ['Waiting for approval', 'var(--amber)'], approved: ['Approved', 'var(--blue)'], published: ['Published', 'var(--green)'], rejected: ['Changes requested', 'var(--red)'], archived: ['Archived (replaced)', 'var(--grey)'] };
+export const UpdateState = ({ s }) => { const m = UPDATE_STATE[s] || [s, 'var(--grey)']; return <span className="chip" style={{ '--c': m[1] }}>{m[0]}</span>; };
+export const ROLE_LABEL = { super_admin: 'Super Admin', project_manager: 'Project Manager', team_member: 'Team Member', internal_viewer: 'Internal Viewer', guest: 'Guest' };
+export const isRestrictedRole = (r) => ['team_member', 'internal_viewer', 'guest'].includes(r);

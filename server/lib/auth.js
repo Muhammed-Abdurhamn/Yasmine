@@ -32,3 +32,18 @@ export function readSession(token) {
 export const newToken = () => crypto.randomBytes(32).toString('base64url');
 export const hashToken = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 export const ROLES = { admin: 'super_admin', pm: 'project_manager', viewer: 'internal_viewer' };
+// Client links can be copied again later: the raw token is also kept encrypted (AES-256-GCM, key derived from SESSION_SECRET).
+// A database copy on its own therefore cannot open any client link.
+const LINK_KEY = crypto.createHash('sha256').update(`${SECRET}:share-links`).digest();
+export function sealToken(t) {
+  const iv = crypto.randomBytes(12); const c = crypto.createCipheriv('aes-256-gcm', LINK_KEY, iv);
+  const enc = Buffer.concat([c.update(String(t), 'utf8'), c.final()]);
+  return `v1.${b64(iv)}.${b64(enc)}.${b64(c.getAuthTag())}`;
+}
+export function openToken(s) {
+  try {
+    const [v, iv, enc, tag] = String(s || '').split('.'); if (v !== 'v1') return null;
+    const d = crypto.createDecipheriv('aes-256-gcm', LINK_KEY, Buffer.from(iv, 'base64url')); d.setAuthTag(Buffer.from(tag, 'base64url'));
+    return Buffer.concat([d.update(Buffer.from(enc, 'base64url')), d.final()]).toString('utf8');
+  } catch { return null; } // secret changed or value tampered with: the link must be regenerated
+}
