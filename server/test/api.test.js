@@ -590,3 +590,73 @@ test('v1.4 jobs: daily reminders, cron secret, storage adapter keys', async () =
   const { saveBlob, readBlob, removeBlob } = await import('../lib/db.js'); const key = await saveBlob(Buffer.from('hello'), 'text/plain');
   assert.ok(String(key).startsWith('db:')); assert.equal((await readBlob(key)).toString(), 'hello'); await removeBlob(key);
 });
+
+// ======================= v1.5 =======================
+test('v1.5 invitations: link sets the password once, expires, PMs invite into their projects only', async () => {
+  const a = ctx.admin; const anon = new Client();
+  const r = ok(await a.post('/api/users', { email: 'Nora@Test.local', name: 'Nora', role: 'team_member', invite: true }));
+  assert.ok(r.invite_token.length >= 43 && r.invite_path === `/#/invite/${r.invite_token}`);
+  assert.equal((await anon.post('/api/auth/login', { email: 'nora@test.local', password: 'anything-at-all' })).status, 401, 'no password until accepted');
+  const users = ok(await a.get('/api/users')); assert.equal(users.find((u) => u.id === r.id).pending, true);
+  const info = ok(await anon.get(`/api/invites/${r.invite_token}`)); assert.equal(info.email, 'nora@test.local'); assert.equal(info.reset, false);
+  assert.equal((await anon.post(`/api/invites/${r.invite_token}`, { password: 'short' })).status, 400);
+  const joined = new Client(); ok(await joined.post(`/api/invites/${r.invite_token}`, { name: 'Nora Design', password: 'NoraPassword!234' }));
+  assert.equal(ok(await joined.get('/api/auth/me')).user.name, 'Nora Design', 'signed in after accepting');
+  assert.equal((await anon.get(`/api/invites/${r.invite_token}`)).status, 404, 'link works once');
+  await new Client().login('nora@test.local', 'NoraPassword!234');
+  assert.ok(ok(await a.get('/api/notifications')).some((n) => n.kind === 'joined'), 'inviter told');
+  // new link replaces the old; admin reset link
+  const r2 = ok(await a.post('/api/users', { email: 'omar@test.local', role: 'guest', invite: true })); const r3 = ok(await a.post(`/api/users/${r2.id}/invite`));
+  assert.equal((await anon.get(`/api/invites/${r2.invite_token}`)).status, 404); ok(await anon.get(`/api/invites/${r3.invite_token}`));
+  // PM: only team members/guests, only into a project they manage
+  const P = await new Client().login('pm@test.local', 'PmPassword!234');
+  assert.equal((await P.post('/api/users', { email: 'x1@test.local', role: 'team_member', invite: true })).status, 403, 'needs a project');
+  assert.equal((await P.post('/api/users', { email: 'x2@test.local', role: 'project_manager', invite: true, project_id: ctx.v14.pid })).status, 403);
+  const r4 = ok(await P.post('/api/users', { email: 'x3@test.local', role: 'team_member', invite: true, project_id: ctx.v14.pid, access: 'assigned' }));
+  const pr = ok(await a.get(`/api/projects/${ctx.v14.pid}`)); assert.equal(pr.members.find((m) => m.id === r4.id).access, 'assigned');
+  assert.equal((await P.post('/api/users', { email: 'x4@test.local', role: 'team_member', password: 'SomePassword!234', project_id: ctx.v14.pid })).status, 403, 'PMs cannot set passwords');
+  // expired link
+  const { run } = await import('../lib/db.js'); const r5 = ok(await a.post('/api/users', { email: 'late@test.local', role: 'guest', invite: true }));
+  await run("UPDATE users SET invite_expires='2020-01-01T00:00:00Z' WHERE id=?", r5.id); assert.equal((await anon.get(`/api/invites/${r5.invite_token}`)).status, 410);
+  ctx.v15 = { nora: r.id };
+});
+
+test('v1.5 per-project access levels: assigned-only, view, comment, edit, full', async () => {
+  const a = ctx.admin; const pid = ok(await a.post('/api/projects', { client_id: ctx.clientId, name: 'Access levels', kickoff_date: '2026-12-01' })).id;
+  const ph = ok(await a.post(`/api/projects/${pid}/phases`, { name: 'Work' })).id; const nora = ctx.v15.nora;
+  const mine = ok(await a.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'Nora: hero banner', planned_start: '2026-12-02', duration: 2, assignees: [nora] })).id;
+  const other = ok(await a.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'Secret backend task', planned_start: '2026-12-02', duration: 2 })).id;
+  const N = await new Client().login('nora@test.local', 'NoraPassword!234');
+  // not a member, but assigned → assigned-only
+  let p = ok(await N.get(`/api/projects/${pid}`)); assert.equal(p.access, 'assigned'); assert.equal(p.assigned_only, true);
+  assert.deepEqual(p.tasks.map((t) => t.id), [mine]); assert.equal(p.members.length, 0);
+  assert.ok(!JSON.stringify(p).includes('Secret backend'), 'other tasks never sent');
+  assert.equal((await N.get(`/api/tasks/${other}/extras`)).status, 403); assert.equal((await N.patch(`/api/tasks/${other}`, { actual_progress: 1 })).status, 403);
+  ok(await N.patch(`/api/tasks/${mine}`, { actual_progress: 0.5 })); ok(await N.post(`/api/tasks/${mine}/comments`, { body: 'On it' }));
+  const sub = ok(await N.post(`/api/projects/${pid}/tasks`, { parent_id: mine, name: 'Mobile version' })).id; assert.ok(sub, 'can add subtasks to own task');
+  assert.equal((await N.post(`/api/projects/${pid}/tasks`, { phase_id: ph, name: 'New top task' })).status, 403);
+  assert.equal((await N.patch(`/api/tasks/${mine}`, { phase_id: ph + 999 })).status, 403, 'cannot move tasks');
+  assert.equal((await N.get(`/api/projects/${pid}/activity`)).status, 403); assert.equal((await N.get(`/api/projects/${pid}/export`)).status, 403);
+  const s = ok(await N.get('/api/search?q=Secret')); assert.ok(!s.results.some((x) => x.type === 'task'), 'search hides other tasks');
+  const dash = ok(await N.get('/api/dashboard')); assert.ok(!JSON.stringify(dash).includes('Secret backend'));
+  // My Tasks
+  const my = ok(await N.get('/api/my-tasks')); assert.ok(my.tasks.some((t) => t.id === mine)); assert.ok(!my.tasks.some((t) => t.id === other));
+  assert.equal((await N.get(`/api/my-tasks?user_id=${ctx.pmId}`)).status, 403, 'team members see only their own list');
+  assert.ok(ok(await a.get(`/api/my-tasks?user_id=${nora}`)).tasks.some((t) => t.id === mine), 'admins can open anyone\'s list');
+  // view → whole project read-only
+  ok(await a.patch(`/api/projects/${pid}`, { members: [{ user_id: nora, access: 'view' }] }));
+  p = ok(await N.get(`/api/projects/${pid}`)); assert.equal(p.tasks.length, 3); assert.equal(p.can_work, false); assert.equal(p.can_comment, false);
+  assert.equal((await N.patch(`/api/tasks/${mine}`, { actual_progress: 1 })).status, 403); assert.equal((await N.post(`/api/tasks/${other}/comments`, { body: 'x' })).status, 403);
+  // comment
+  ok(await a.patch(`/api/projects/${pid}`, { members: [{ user_id: nora, access: 'comment' }] })); ok(await N.post(`/api/tasks/${other}/comments`, { body: 'Question' }));
+  assert.equal((await N.patch(`/api/tasks/${other}`, { actual_progress: 1 })).status, 403);
+  // edit
+  ok(await a.patch(`/api/projects/${pid}`, { members: [{ user_id: nora, access: 'edit' }] })); ok(await N.patch(`/api/tasks/${other}`, { actual_progress: 0.2 }));
+  assert.equal((await N.patch(`/api/projects/${pid}`, { name: 'x' })).status, 403);
+  // full → manages the project
+  ok(await a.patch(`/api/projects/${pid}`, { members: [{ user_id: nora, access: 'full' }] })); ok(await N.patch(`/api/projects/${pid}`, { description: 'Updated by Nora' }));
+  // caps: a guest cannot get full; an internal viewer stays read-only
+  const g = ok(await a.post('/api/users', { email: 'cap-guest@test.local', name: 'Cap Guest', role: 'guest', password: 'GuestPassword!234' })).id;
+  ok(await a.patch(`/api/projects/${pid}`, { members: [{ user_id: nora, access: 'full' }, { user_id: g, access: 'full' }] }));
+  assert.equal(ok(await a.get(`/api/projects/${pid}`)).members.find((m) => m.id === g).access, 'edit');
+});

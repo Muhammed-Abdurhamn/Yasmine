@@ -8,19 +8,21 @@ import { PortalView } from './Portal.jsx';
 import { treeOrder } from '../Gantt.jsx';
 import { BoardView, CalendarView, LanesView, WorkloadView, TeamView, ActivityView } from './Views.jsx';
 import { MilestonesTab, ClientUpdatesTab } from './ClientItems.jsx';
+import { ProjectPeople } from './People.jsx';
 
 /** After “show to client”: the item waits for approval in Client updates. */
 export const shareToast = (r) => { if (r?.pending_client_update) toast('Sent for approval — it reaches the client once published from Client updates'); };
 // Task views share one set of task records; each is a different way of looking at them.
 export const VIEWS = [['structure', 'List', 'list'], ['board', 'Board', 'board'], ['calendar', 'Calendar', 'calendar'], ['timeline', 'Gantt', 'gantt'], ['lanes', 'Timeline', 'timeline'], ['workload', 'Workload', 'reports'], ['team', 'Team', 'team'], ['activity', 'Activity', 'pulse']];
-const TABS = [['overview', 'Overview'], ['structure', 'Tasks'], ['milestones', 'Milestones & deliverables'], ['client-updates', 'Client updates', 'edit'], ['dependencies', 'Dependencies'], ['updates', 'Updates & files'], ['approvals', 'Approvals'], ['notes', 'My notes & to-dos'], ['share', 'Client view & link', 'edit'], ['excel', 'Excel']];
+const TABS = [['overview', 'Overview'], ['structure', 'Tasks'], ['milestones', 'Milestones & deliverables'], ['client-updates', 'Client updates', 'edit'], ['dependencies', 'Dependencies'], ['updates', 'Updates & files'], ['approvals', 'Approvals'], ['notes', 'My notes & to-dos'], ['people', 'People', 'edit'], ['share', 'Client view & link', 'edit'], ['excel', 'Excel']];
 
 export default function ProjectDetail({ id, tab, query = {} }) {
   const app = useApp(); const d = useLoad(() => get(`/api/projects/${id}`), [id]); const [modal, setModal] = useState(null);
   if (d.error) return <div className="page"><div className="alert err">{d.error.message}</div></div>; const p = d.data; if (!p) return <div className="page" />;
   const { project: pr } = p; const edit = p.can_edit; const work = p.can_work; const reload = d.reload;
-  const tabs = TABS.filter(([, , need]) => !need || edit);
-  const isView = VIEWS.some(([k]) => k === tab); const known = isView || tabs.some(([k]) => k === tab) ? tab : 'overview'; // an unknown tab in a link falls back to the overview
+  const own = p.assigned_only; // ClickUp-style "assigned tasks only" access: just their tasks, in the task views
+  const tabs = own ? [['structure', 'My tasks here']] : TABS.filter(([, , need]) => !need || edit); const views = own ? VIEWS.filter(([k]) => ['structure', 'board', 'calendar', 'timeline'].includes(k)) : VIEWS;
+  const isView = views.some(([k]) => k === tab); const known = isView || tabs.some(([k]) => k === tab) ? tab : own ? 'structure' : 'overview'; // an unknown tab in a link falls back to the overview
   const projectStatuses = app.statuses.filter((s) => s.scope === 'project');
   return (
     <div className="page">
@@ -28,14 +30,15 @@ export default function ProjectDetail({ id, tab, query = {} }) {
       <div className="page-head"><div><h1>{pr.name}{pr.is_template && <span className="chip" style={{ '--c': 'var(--accent)', marginLeft: 10, verticalAlign: 'middle' }}>Template</span>}{pr.archived && <span className="chip" style={{ '--c': 'var(--grey)', marginLeft: 10, verticalAlign: 'middle' }}>Archived</span>}</h1>
         <div className="row wrap" style={{ marginTop: 8 }}><HealthChip h={pr.health} /><StatusChip id={pr.status_id} statuses={app.statuses} /><span className="muted small">Status date {fmt(pr.status_date_effective)}</span>{!work && <span className="chip plain" style={{ '--c': 'var(--grey)' }}>{p.can_comment ? 'View and comment' : 'View only'}</span>}</div></div>
         <div className="row right wrap">
-          <a className="btn" href={`#/messages?new=1&project=${pr.id}`} title="Start a project thread"><Icon n="msg" /> Thread</a>
+          {!own && <><a className="btn" href={`#/messages?new=1&project=${pr.id}`} title="Start a project thread"><Icon n="msg" /> Thread</a>
           {p.tasks.length ? <><a className="btn" href={`/api/projects/${id}/export`}><Icon n="excel" /> Excel</a>{app.config?.pdf && <a className="btn" href={`/api/projects/${id}/export?format=pdf`}><Icon n="dl" /> PDF</a>}</> : <button className="btn" disabled title="Add at least one task to export"><Icon n="excel" /> Excel</button>}
-          {app.isPM && <button className="btn" onClick={() => setModal('dup')}><Icon n="copy" /> Duplicate</button>}
+          </>}{app.isPM && <button className="btn" onClick={() => setModal('dup')}><Icon n="copy" /> Duplicate</button>}
           {edit && <button className="btn" onClick={async () => { await act(() => post(`/api/projects/${id}/archive`, { archived: !pr.archived }), pr.archived ? 'Project restored' : 'Project archived'); reload(); }}>{pr.archived ? 'Restore' : 'Archive'}</button>}</div></div>
       <nav className="tabs" aria-label="Project sections">{tabs.map(([k, l]) => <a key={k} href={`#/projects/${id}/${k}`} className={known === k || (k === 'structure' && isView) ? 'on' : ''}>{l}</a>)}</nav>
-      {isView && <nav className="subnav" aria-label="Task views">{VIEWS.map(([k, l, i]) => <a key={k} href={`#/projects/${id}/${k}`} className={known === k ? 'on' : ''}><Icon n={i} s={14} />{l}</a>)}</nav>}
+      {own && <div className="alert" style={{ marginBottom: 12 }}>You can see the tasks assigned to you in this project. Ask the project manager if you need access to the whole project.</div>}
+      {(isView || own) && <nav className="subnav" aria-label="Task views">{views.map(([k, l, i]) => <a key={k} href={`#/projects/${id}/${k}`} className={known === k ? 'on' : ''}><Icon n={i} s={14} />{l}</a>)}</nav>}
       {known === 'overview' && <Overview p={p} edit={edit} reload={reload} onEdit={() => setModal('edit')} projectStatuses={projectStatuses} />}
-      {known === 'structure' && <Structure p={p} edit={edit} work={work} reload={reload} query={query} />}
+      {known === 'structure' && <Structure p={p} edit={edit} work={work && !own} reload={reload} query={query} />}
       {known === 'board' && <BoardView p={p} work={work} reload={reload} query={query} />}
       {known === 'calendar' && <CalendarView p={p} work={work} reload={reload} query={query} />}
       {known === 'timeline' && <GanttView p={p} edit={work} reload={reload} />}
@@ -50,6 +53,7 @@ export default function ProjectDetail({ id, tab, query = {} }) {
       {known === 'approvals' && <Approvals p={p} edit={edit} />}
       {known === 'notes' && <ProjectNotes projectId={p.project.id} projectName={pr.name} />}
       {known === 'share' && edit && <ClientViewTab p={p} reload={reload} />}
+      {known === 'people' && edit && <ProjectPeople p={p} reload={reload} />}
       {known === 'excel' && <ExcelTab p={p} edit={edit} reload={reload} />}
       {modal === 'dup' && <DuplicateProject project={pr} onClose={() => setModal(null)} />}{modal === 'edit' && <EditProject p={p} onClose={() => setModal(null)} onSaved={reload} />}
     </div>
@@ -69,7 +73,7 @@ function EditProject({ p, onClose, onSaved }) {
     contact_name: pr.contact_name || '', contact_email: pr.contact_email || '', contact_phone: pr.contact_phone || '' });
   const s = (k) => (e) => setF({ ...f, [k]: e.target.value }); const viewers = users.filter((u) => ['team_member', 'internal_viewer', 'guest'].includes(u.role));
   const errs = { contact_email: emailError(f.contact_email), contact_phone: phoneError(f.contact_phone), name: f.name.trim() ? '' : 'Project name is required' }; const invalid = Object.values(errs).some(Boolean);
-  const save = async () => { const r = await act(() => patch(`/api/projects/${pr.id}`, { ...f, pm_id: f.pm_id || null, calendar_id: f.calendar_id || null, status_date: f.status_date || null, members: f.members }), 'Project updated'); if (r) { onSaved(); onClose(); } };
+  const save = async () => { const r = await act(() => patch(`/api/projects/${pr.id}`, { ...f, pm_id: f.pm_id || null, calendar_id: f.calendar_id || null, status_date: f.status_date || null, members: undefined }), 'Project updated'); if (r) { onSaved(); onClose(); } };
   return <Modal title="Edit project" wide onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={save} disabled={invalid}>Save</button></>}>
     <div className="grid g3"><VField label="Project name" error={errs.name}><input type="text" value={f.name} onChange={s('name')} /></VField><Field label="Kick-off date"><input type="date" value={f.kickoff_date} onChange={s('kickoff_date')} /></Field><Field label="Expected completion"><input type="date" value={f.expected_completion} onChange={s('expected_completion')} /></Field>
       <Field label="Project manager"><select value={f.pm_id} onChange={s('pm_id')} disabled={!isAdmin}><option value="">Unassigned</option>{users.filter((u) => ['super_admin', 'project_manager'].includes(u.role)).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select></Field>
@@ -81,7 +85,7 @@ function EditProject({ p, onClose, onSaved }) {
       <VField label="Email" error={errs.contact_email}><input type="email" value={f.contact_email} onChange={s('contact_email')} placeholder="name@company.com" /></VField>
       <VField label="Phone number" error={errs.contact_phone}><input type="tel" value={f.contact_phone} onChange={s('contact_phone')} placeholder="+20 100 123 4567" /></VField></div>
     <div className="grid g2" style={{ marginTop: 14 }}><Field label="Description"><textarea value={f.description} onChange={s('description')} /></Field><Field label="Timeline note" hint="Shown in the Notes column of the Excel export"><textarea value={f.note} onChange={s('note')} /></Field></div>
-    {<div style={{ marginTop: 14 }}><h3 style={{ marginBottom: 6 }}>People with access</h3><div className="small muted" style={{ marginBottom: 6 }}>Team members, internal viewers and guests only see projects they are added to (team members also see projects with a task assigned to them).</div><div className="row wrap">{viewers.map((u) => <label key={u.id} className="check"><input type="checkbox" checked={f.members.includes(u.id)} onChange={(e) => setF({ ...f, members: e.target.checked ? [...f.members, u.id] : f.members.filter((x) => x !== u.id) })} />{u.name} <span className="muted small">· {ROLE_LABEL[u.role]}</span></label>)}{!viewers.length && <span className="muted small">No team members, viewers or guests yet.</span>}</div></div>}
+    <div className="small muted" style={{ marginTop: 14 }}>People and their access to this project are managed on the <a href={`#/projects/${pr.id}/people`} onClick={onClose}>People</a> tab.</div>
   </Modal>;
 }
 
@@ -192,8 +196,8 @@ export function TaskForm({ p, task, phaseId, parentId, onClose, onSaved, readOnl
       <div className="grid g3">
         <div style={{ gridColumn: 'span 2' }}><VField label="Name" error={!isNew || f.name ? errs.name : ''}><input type="text" value={f.name} onChange={s('name')} autoFocus={isNew} disabled={ro} /></VField></div>
         <Field label="Type"><select value={f.type_id} onChange={s('type_id')} disabled={ro}><option value="">—</option>{taskTypes.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></Field>
-        <Field label="Phase"><select value={f.phase_id} onChange={s('phase_id')} disabled={ro || !!f.parent_id}>{p.phases.map((x) => <option key={x.id} value={x.id}>{x.name}{x.subtitle ? ` – ${x.subtitle}` : ''}</option>)}</select></Field>
-        <div style={{ gridColumn: 'span 2' }}><Field label="Subtask of" hint="Optional — group this task under another task"><select value={f.parent_id} onChange={(e) => { const par = p.tasks.find((t) => t.id === Number(e.target.value)); setF({ ...f, parent_id: e.target.value, phase_id: par ? par.phase_id : f.phase_id }); }} disabled={ro}>
+        <Field label="Phase"><select value={f.phase_id} onChange={s('phase_id')} disabled={ro || !!f.parent_id || (p.assigned_only && !isNew)}>{p.phases.map((x) => <option key={x.id} value={x.id}>{x.name}{x.subtitle ? ` – ${x.subtitle}` : ''}</option>)}</select></Field>
+        <div style={{ gridColumn: 'span 2' }}><Field label="Subtask of" hint="Optional — group this task under another task"><select value={f.parent_id} onChange={(e) => { const par = p.tasks.find((t) => t.id === Number(e.target.value)); setF({ ...f, parent_id: e.target.value, phase_id: par ? par.phase_id : f.phase_id }); }} disabled={ro || (p.assigned_only && !isNew)}>
           <option value="">— Top-level task —</option>{parentOpts.map((t) => <option key={t.id} value={t.id}>{'  '.repeat(t.depth)}{t.depth ? '↳ ' : ''}{t.name.slice(0, 80)}</option>)}</select></Field></div>
         <Field label="Planned start"><input type="date" value={f.planned_start} onChange={s('planned_start')} disabled={ro} /></Field>
         <VField label="Duration (working days)" error={errs.duration} hint={task?.planned_end ? `Ends ${fmt(task.planned_end)}` : 'Empty = 1 day. End date follows the working calendar'}><input type="number" min="1" value={f.duration} onChange={s('duration')} disabled={ro} /></VField>

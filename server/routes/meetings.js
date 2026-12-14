@@ -3,7 +3,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { route, bad, forbidden, notFound, HttpError } from '../lib/http.js';
 import { all, get, run, tx, json, saveBlob, readBlob, removeBlob, filterAsync, mapAsync } from '../lib/db.js';
-import { loadProject, canView, canEdit, requireRole, isMember, isRestricted } from '../lib/service.js';
+import { loadProject, canView as canViewAny, canEdit, requireRole, isMember, isRestricted, isAssignedOnly } from '../lib/service.js';
+// Meetings belong to the whole project: people with "assigned tasks only" access do not see them.
+const canView = async (u, p) => (await canViewAny(u, p)) && !(await isAssignedOnly(u, p));
 import { requestShare } from '../lib/publish.js';
 import { sanitizeHtml, htmlToText, fillTemplate, buildDefaultTemplate, convertToPdf } from '../lib/mom.js';
 import { parseISO } from '../lib/schedule.js';

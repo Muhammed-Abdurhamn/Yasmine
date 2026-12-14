@@ -2,14 +2,17 @@ import { route, bad, forbidden, notFound, rateLimit, HttpError, UPLOAD_LIMIT } f
 import { pdfAvailable } from '../lib/mom.js';
 import { all, get, run, tx, getSetting, setSetting, json, filterAsync, mapAsync } from '../lib/db.js';
 import { hashPassword, verifyPassword, signSession, readSession } from '../lib/auth.js';
-import { requireRole, computeProject, canView, thresholds, isRestricted } from '../lib/service.js';
+import { requireRole, computeProject, canView, canEdit, thresholds, isRestricted, visibleTaskIds, capAccess } from '../lib/service.js';
+import crypto from 'node:crypto';
+import { notify } from '../lib/activity.js';
 import { today, addDays } from '../lib/schedule.js';
 import { email as vEmail, phone as vPhone } from '../lib/validate.js';
 
 const PROD = process.env.NODE_ENV === 'production';
 const SECURE_COOKIE = process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE !== 'false' : PROD; // HTTPS-only cookie in production
 const cookie = (v, maxAge) => `tx_session=${v}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}${SECURE_COOKIE ? '; Secure' : ''}`;
-const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, active: !!u.active, department_id: u.department_id ?? null, can_approve: u.role === 'super_admin' || !!u.can_approve });
+const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, active: !!u.active, department_id: u.department_id ?? null, can_approve: u.role === 'super_admin' || !!u.can_approve,
+  pending: u.password_hash === 'invited', invite_expires: u.invite_hash ? u.invite_expires : null, joined_at: u.joined_at || null });
 const ROLE_LIST = ['super_admin', 'project_manager', 'team_member', 'internal_viewer', 'guest'];
 const str = (v, max = 500) => (v == null ? null : String(v).trim().slice(0, max));
 const req = (v, label) => { if (v == null || String(v).trim() === '') throw bad(`${label} is required`); return String(v).trim(); };
@@ -42,22 +45,57 @@ route('POST', '/api/auth/password', async (ctx) => {
 
 // ---- users ----
 route('GET', '/api/users', async (ctx) => { requireRole(ctx, 'super_admin'); return (await all('SELECT * FROM users ORDER BY name')).map(publicUser); });
-route('GET', '/api/users/basic', async () => (await all('SELECT id,name,role,department_id,can_approve FROM users WHERE active=1 ORDER BY name')));
+route('GET', '/api/users/basic', async () => (await all('SELECT id,name,email,role,department_id,can_approve,(password_hash=\'invited\') AS pending FROM users WHERE active=1 ORDER BY name')));
 const deptOf = async (v) => { if (v == null || v === '') return null; if (!(await get('SELECT 1 FROM departments WHERE id=?', Number(v)))) throw bad('Department not found'); return Number(v); };
+// Adding people: either with a password the admin sets, or by invitation — the person opens a one-time link and chooses their own password.
+// Invitation links are 256-bit random tokens; only their SHA-256 is stored; they expire after INVITE_DAYS and stop working once used.
+// (E-mail delivery can be added later: the response already carries the link to send.)
+const INVITE_DAYS = 7; const sha = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+async function newInvite(userId, by) { const token = crypto.randomBytes(32).toString('base64url'); const exp = new Date(Date.now() + INVITE_DAYS * 864e5).toISOString();
+  await run('UPDATE users SET invite_hash=?, invite_expires=?, invited_by=?, invited_at=? WHERE id=?', sha(token), exp, by, new Date().toISOString(), userId); return { invite_token: token, invite_path: `/#/invite/${token}`, invite_expires: exp }; }
+// Super Admins add anyone. Project Managers can invite team members and guests straight into a project they manage.
+async function inviteAllowed(ctx, role, projectId) {
+  if (ctx.user.role === 'super_admin') return; if (ctx.user.role !== 'project_manager') throw forbidden('Insufficient permissions');
+  if (!['team_member', 'guest'].includes(role)) throw forbidden('Project managers can invite team members and guests');
+  const p = projectId && await get('SELECT * FROM projects WHERE id=?', Number(projectId)); if (!p || !(await canEdit(ctx.user, p))) throw forbidden('Choose a project you manage to invite people into');
+}
 route('POST', '/api/users', async (ctx) => {
-  requireRole(ctx, 'super_admin'); const b = ctx.body;
-  if (!ROLE_LIST.includes(b.role)) throw bad('Invalid role');
-  if (String(b.password || '').length < 10) throw bad('Password must be at least 10 characters');
-  const em = vEmail(req(b.email, 'Email'), 'Email'); if ((await get('SELECT 1 FROM users WHERE email=?', em))) throw bad('Email already exists');
-  return { id: (await run('INSERT INTO users(email,name,role,password_hash,department_id,can_approve) VALUES(?,?,?,?,?,?)', em, req(b.name, 'Name'), b.role, hashPassword(b.password), (await deptOf(b.department_id)), b.role === 'super_admin' || (b.role === 'project_manager' && b.can_approve) ? 1 : 0)).id };
+  const b = ctx.body; if (!ROLE_LIST.includes(b.role)) throw bad('Invalid role');
+  await inviteAllowed(ctx, b.role, b.project_id); const invite = !!b.invite || !b.password;
+  if (!invite && ctx.user.role !== 'super_admin') throw forbidden('Only a Super Admin can set passwords for other people');
+  if (!invite && String(b.password || '').length < 10) throw bad('Password must be at least 10 characters');
+  const em = vEmail(req(b.email, 'Email'), 'Email').toLowerCase(); if ((await get('SELECT 1 FROM users WHERE email=?', em))) throw bad('Someone with this email already has an account');
+  const name = String(b.name || '').trim() || em.split('@')[0];
+  const id = (await run('INSERT INTO users(email,name,role,password_hash,department_id,can_approve,joined_at) VALUES(?,?,?,?,?,?,?)', em, name, b.role, invite ? 'invited' : hashPassword(b.password), (await deptOf(b.department_id)),
+    ctx.user.role === 'super_admin' && (b.role === 'super_admin' || (b.role === 'project_manager' && b.can_approve)) ? 1 : 0, invite ? null : new Date().toISOString())).id;
+  if (b.project_id) { const p = await get('SELECT id FROM projects WHERE id=?', Number(b.project_id)); if (p) await run('INSERT INTO project_members(project_id,user_id,access) VALUES(?,?,?) ON CONFLICT (project_id,user_id) DO UPDATE SET access=EXCLUDED.access', p.id, id, capAccess(b.role, b.access)); }
+  return { id, ...(invite ? await newInvite(id, ctx.user.id) : {}) };
 });
+// A new link for someone who has not joined yet (the old one stops working). Super Admins can also use it as a password-reset link for anyone.
+route('POST', '/api/users/:id/invite', async (ctx) => {
+  const u = await get('SELECT * FROM users WHERE id=?', Number(ctx.params.id)); if (!u) throw notFound();
+  if (ctx.user.role !== 'super_admin') { if (!(ctx.user.role === 'project_manager' && u.password_hash === 'invited' && u.invited_by === ctx.user.id)) throw forbidden('Only a Super Admin can do this'); }
+  if (!u.active) throw bad('Reactivate the account first'); return newInvite(u.id, ctx.user.id);
+});
+route('DELETE', '/api/users/:id/invite', async (ctx) => { requireRole(ctx, 'super_admin'); await run('UPDATE users SET invite_hash=NULL, invite_expires=NULL WHERE id=?', Number(ctx.params.id)); return { ok: true }; });
+const inviteUser = async (ctx) => { rateLimit(`invite:${ctx.ip}`, 30, 10 * 60e3); const u = await get('SELECT * FROM users WHERE invite_hash=? AND active=1', sha(ctx.params.token));
+  if (!u) throw notFound('This invitation link is not valid. It may have been used already or replaced by a newer link.'); if (u.invite_expires < new Date().toISOString()) throw new HttpError(410, 'This invitation link has expired. Ask your administrator for a new one.'); return u; };
+route('GET', '/api/invites/:token', async (ctx) => { const u = await inviteUser(ctx); const by = u.invited_by ? await get('SELECT name FROM users WHERE id=?', u.invited_by) : null;
+  return { name: u.name, email: u.email, role: u.role, invited_by: by?.name || null, reset: u.password_hash !== 'invited', expires: u.invite_expires }; }, { public: true });
+route('POST', '/api/invites/:token', async (ctx) => {
+  const u = await inviteUser(ctx); const pw = String(ctx.body.password || ''); if (pw.length < 10) throw bad('Password must be at least 10 characters');
+  const name = String(ctx.body.name || '').trim() || u.name; const first = u.password_hash === 'invited';
+  await run('UPDATE users SET password_hash=?, name=?, invite_hash=NULL, invite_expires=NULL, joined_at=COALESCE(joined_at, ?) WHERE id=?', hashPassword(pw), name.slice(0, 120), new Date().toISOString(), u.id);
+  if (first && u.invited_by) await notify([u.invited_by], { kind: 'joined', title: `${name} accepted your invitation`, href: '#/users' }, { id: u.id });
+  ctx.setCookie(cookie(signSession(u.id), 7 * 86400)); return { user: publicUser({ ...u, name, password_hash: 'x' }) };
+}, { public: true });
 route('PATCH', '/api/users/:id', async (ctx) => {
   requireRole(ctx, 'super_admin'); const id = Number(ctx.params.id); const b = ctx.body; const u = (await get('SELECT * FROM users WHERE id=?', id)); if (!u) throw notFound();
   if (id === ctx.user.id && (b.active === false || (b.role && b.role !== 'super_admin'))) throw bad('You cannot demote or deactivate yourself');
   if (b.role && !ROLE_LIST.includes(b.role)) throw bad('Invalid role');
   const role = b.role ?? u.role; const appr = role === 'super_admin' ? 1 : role === 'project_manager' ? (b.can_approve !== undefined ? (b.can_approve ? 1 : 0) : u.can_approve) : 0;
   (await run('UPDATE users SET name=?, role=?, active=?, department_id=?, can_approve=? WHERE id=?', b.name ?? u.name, role, b.active === undefined ? u.active : b.active ? 1 : 0, b.department_id !== undefined ? (await deptOf(b.department_id)) : u.department_id, appr, id));
-  if (b.password) { if (String(b.password).length < 10) throw bad('Password must be at least 10 characters'); (await run('UPDATE users SET password_hash=? WHERE id=?', hashPassword(b.password), id)); }
+  if (b.password) { if (String(b.password).length < 10) throw bad('Password must be at least 10 characters'); (await run('UPDATE users SET password_hash=?, invite_hash=NULL, invite_expires=NULL, joined_at=COALESCE(joined_at, ?) WHERE id=?', hashPassword(b.password), new Date().toISOString(), id)); }
   return { ok: true };
 });
 
@@ -151,9 +189,9 @@ route('GET', '/api/dashboard', async (ctx) => {
   const clients = new Map((await all('SELECT id,name FROM clients')).map((c) => [c.id, c.name])); const st = new Map((await all('SELECT * FROM statuses')).map((s) => [s.id, s]));
   const rows = []; const attention = []; const deadlines = []; const milestones = [];
   for (const p of projects) {
-    const c = (await computeProject(p)); const base = { project_id: p.id, project: p.name, client_id: p.client_id, client: clients.get(p.client_id) };
+    const c = (await computeProject(p)); const only = await visibleTaskIds(ctx.user, p); if (only) c.tasks = c.tasks.filter((t) => only.has(t.id)); const base = { project_id: p.id, project: p.name, client_id: p.client_id, client: clients.get(p.client_id) };
     rows.push({ ...base, pm_id: p.pm_id, status_id: p.status_id, health: c.project.health, planned_progress: c.project.planned_progress, actual_progress: c.project.actual_progress, planned_end: p.planned_end, delayed_phases: c.phases.filter((x) => x.health === 'delayed').length, at_risk_phases: c.phases.filter((x) => x.health === 'at_risk').length });
-    for (const m of (await all("SELECT id, name, status, agreed_date, committed_date, actual_date, published FROM client_items WHERE project_id=? AND kind='milestone' AND status<>'completed' ORDER BY agreed_date NULLS LAST, id", p.id)))
+    if (!only) for (const m of (await all("SELECT id, name, status, agreed_date, committed_date, actual_date, published FROM client_items WHERE project_id=? AND kind='milestone' AND status<>'completed' ORDER BY agreed_date NULLS LAST, id", p.id)))
       milestones.push({ ...base, item_id: m.id, name: m.name, status: m.status, planned_end: m.agreed_date || m.committed_date, published: !!m.published, overdue: !!((m.agreed_date || m.committed_date) && (m.agreed_date || m.committed_date) < t) });
     for (const task of c.tasks) {
       const open = task.actual_progress < 1 && st.get(task.status_id)?.category !== 'done' && st.get(task.status_id)?.category !== 'cancelled';
@@ -180,7 +218,8 @@ route('GET', '/api/search', async (ctx) => {
     .forEach((c) => out.push({ type: 'client', id: c.id, title: c.name, sub: c.industry || 'Client', href: `#/clients/${c.id}` }));
   visibleProjects.filter((p) => p.name.toLowerCase().includes(term.toLowerCase()) || p.client_name.toLowerCase().includes(term.toLowerCase())).slice(0, 8)
     .forEach((p) => out.push({ type: 'project', id: p.id, title: p.name, sub: p.client_name + (p.archived ? ' · archived' : ''), href: `#/projects/${p.id}` }));
-  (await all('SELECT t.id, t.name, t.project_id, t.kind FROM tasks t WHERE t.name ILIKE ? LIMIT 40', l)).filter((t) => pids.has(t.project_id)).slice(0, 8)
+  const onlyBy = new Map(); for (const p of visibleProjects) { const o = await visibleTaskIds(u, p); if (o) onlyBy.set(p.id, o); }
+  (await all('SELECT t.id, t.name, t.project_id, t.kind FROM tasks t WHERE t.name ILIKE ? LIMIT 40', l)).filter((t) => pids.has(t.project_id) && (!onlyBy.has(t.project_id) || onlyBy.get(t.project_id).has(t.id))).slice(0, 8)
     .forEach((t) => out.push({ type: 'task', id: t.id, title: t.name, sub: visibleProjects.find((p) => p.id === t.project_id).name, href: `#/projects/${t.project_id}/structure?task=${t.id}` }));
   (await all(`SELECT m.id, m.title, m.meeting_at, m.project_id, m.official_rev_id, c.name AS client FROM meetings m JOIN clients c ON c.id=m.client_id WHERE m.title ILIKE ? OR EXISTS(SELECT 1 FROM meeting_revisions r WHERE r.meeting_id=m.id AND r.content_text ILIKE ?) ORDER BY m.meeting_at DESC LIMIT 30`, l, l))
     .filter((m) => !isRestricted(u) || (m.project_id && pids.has(m.project_id) && m.official_rev_id)).slice(0, 6)

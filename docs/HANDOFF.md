@@ -1,4 +1,15 @@
-# Trendlix Project Portal — Handoff notes (v1.4)
+# Trendlix Project Portal — Handoff notes (v1.5)
+
+## v1.5 — My Tasks, per-project access, invitations (14 Dec 2026)
+
+- **My Tasks** (sidebar): everything assigned to the signed-in person across all projects. Open / Overdue / Due this week / Completed, grouped by due date or by project, opens the task drawer in place. Super Admins and PMs can switch to any person's list (`/api/my-tasks?user_id=`).
+- **Per-project access (ClickUp-style)** — project → **People** tab. Each member gets a level: *Assigned tasks only* · *View* · *Comment* · *Edit* · *Full*. The role caps the level (internal viewers: View; guests: up to Edit; team members and PMs: up to Full). A team member who is not added but has a task assigned gets *Assigned tasks only* automatically.
+  - Assigned-only people receive only their tasks (and subtasks) from the server — never other tasks, members, activity, meetings, exports or client data — and can update their own tasks, add subtasks to them and comment.
+  - Defaults when added: team member Edit, guest Comment, internal viewer View (same behaviour as v1.4 for existing members).
+- **Invitations by link** — User Management → *Invite user*, or project → People → *Invite by e-mail*. You get a one-time link (copy, open in e-mail, or WhatsApp); the person chooses their name and password and is signed in. Links expire after 7 days; *New link* replaces the old one; for active users the same button makes a password-reset link. PMs can invite team members and guests into projects they manage; only Super Admins can set passwords for others. Only a hash of each link is stored. Automatic invitation e-mails can be added later — the API already returns the link to send.
+
+Schema v5 migrates automatically. **38/38 API tests pass** (2 new: invitations; all five access levels including caps, search/dashboard/My Tasks filtering). Browser-checked: invite → accept → My Tasks → task drawer, assigned-only project view, People tab.
+
 
 ## v1.4 — client layer, collaboration and work views (14 Dec 2026)
 

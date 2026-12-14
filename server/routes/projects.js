@@ -5,7 +5,7 @@ import { route, bad, forbidden, notFound, rateLimit, HttpError } from '../lib/ht
 import { all, get, run, tx, json, saveBlob, readBlob, removeBlob, filterAsync, mapAsync, DEFAULT_CLIENT_VIEW } from '../lib/db.js';
 import { newToken, hashToken, sealToken, openToken } from '../lib/auth.js';
 import { email as vEmail, phone as vPhone, url as vUrl } from '../lib/validate.js';
-import { loadProject, computeProject, calendarOf, canView, canEdit, requireRole, syncProjectDates, runCascade, normalizeTaskDates, nextStartFor, resequence, duplicateProject, isAdmin, permissionsFor } from '../lib/service.js';
+import { loadProject, computeProject, calendarOf, canView, canEdit, requireRole, syncProjectDates, runCascade, normalizeTaskDates, nextStartFor, resequence, duplicateProject, isAdmin, permissionsFor, taskAccess, isAssignedOnly, visibleTaskIds, accessOf, capAccess, ACCESS, canWork } from '../lib/service.js';
 import { cleanTypeId, cleanRecurrence, defaultTypeId, setAssignees, assigneesOf, afterTaskSaved } from '../lib/taskhooks.js';
 import { logActivity } from '../lib/activity.js';
 import { requestShare } from '../lib/publish.js';
@@ -22,7 +22,10 @@ const PARTIES = ['trendlix', 'client', 'third_party', 'joint'];
 const party = (v) => { if (v == null) return 'trendlix'; if (!PARTIES.includes(v)) throw bad('Responsible party must be trendlix, client, third_party or joint'); return v; };
 const defaultStatus = async (scope) => (await get('SELECT id FROM statuses WHERE scope=? AND is_default=1', scope))?.id ?? (await get('SELECT id FROM statuses WHERE scope=? ORDER BY sort_order LIMIT 1', scope))?.id;
 const checkStatus = async (id, scope) => { if (id == null) return null; if (!(await get('SELECT 1 FROM statuses WHERE id=? AND scope=?', Number(id), scope))) throw bad(`Invalid ${scope} status`); return Number(id); };
-const taskProject = async (ctx, id, level) => { const t = (await get('SELECT * FROM tasks WHERE id=?', Number(id))); if (!t) throw notFound('Task not found'); return { t, p: (await loadProject(ctx, t.project_id, level === 'work' ? { work: true } : { edit: !!level })) }; };
+// level: 'own' = change this task (assigned-only members may change their own tasks); 'work' = any task work incl. structure moves; true = project edit; falsy = view.
+const taskProject = async (ctx, id, level) => { const t = (await get('SELECT * FROM tasks WHERE id=?', Number(id))); if (!t) throw notFound('Task not found');
+  if (level === 'own' || !level) { const p = await loadProject(ctx, t.project_id, { assignedOk: true }); if (!(await taskAccess(ctx.user, p, t.id, level ? 'edit' : 'view'))) throw forbidden(level ? 'You can view this task but not change it' : 'You cannot see this task'); return { t, p }; }
+  return { t, p: (await loadProject(ctx, t.project_id, level === 'work' ? { work: true } : { edit: true })) }; };
 const phaseProject = async (ctx, id, edit) => { const ph = (await get('SELECT * FROM phases WHERE id=?', Number(id))); if (!ph) throw notFound('Phase not found'); return { ph, p: (await loadProject(ctx, ph.project_id, { edit })) }; };
 
 // ---------- projects ----------
@@ -39,8 +42,14 @@ route('GET', '/api/projects', async (ctx) => {
     health: c.health, planned_progress: c.planned_progress, actual_progress: c.actual_progress, can_edit: (await canEdit(ctx.user, p)) }; }));
 });
 route('GET', '/api/projects/:id', async (ctx) => {
-  const p = (await loadProject(ctx, ctx.params.id)); const c = (await computeProject(p)); const client = (await get('SELECT id,name FROM clients WHERE id=?', p.client_id));
-  const members = (await all('SELECT u.id,u.name,u.role FROM project_members m JOIN users u ON u.id=m.user_id WHERE m.project_id=?', p.id));
+  const p = (await loadProject(ctx, ctx.params.id, { assignedOk: true })); const c = (await computeProject(p)); const client = (await get('SELECT id,name FROM clients WHERE id=?', p.client_id));
+  const members = (await all('SELECT u.id,u.name,u.role,m.access FROM project_members m JOIN users u ON u.id=m.user_id WHERE m.project_id=?', p.id)).map((m) => ({ ...m, access: capAccess(m.role, m.access) }));
+  const only = await visibleTaskIds(ctx.user, p);
+  if (only) { // assigned-only: their tasks and subtasks, the phases those sit in; nothing else about the project
+    c.tasks = c.tasks.filter((t) => only.has(t.id)).map((t) => (t.parent_id && !only.has(t.parent_id) ? { ...t, parent_id: null } : t));
+    const phs = new Set(c.tasks.map((t) => t.phase_id)); c.phases = c.phases.filter((ph) => phs.has(ph.id)); const fs = new Set(c.phases.map((ph) => ph.folder_id)); c.folders = c.folders.filter((f) => fs.has(f.id));
+    c.dependencies = c.dependencies.filter((d) => only.has(d.predecessor_id) && only.has(d.successor_id));
+  }
   const tpl = (await get('SELECT id,name FROM excel_templates WHERE project_id=?', p.id)) || (await get('SELECT id,name FROM excel_templates WHERE is_default=1'));
   const ids = c.tasks.map((t) => t.id); const inList = ids.length ? ids.join(',') : '0';
   const asg = new Map(); for (const r of (await all(`SELECT task_id, user_id FROM task_assignees WHERE task_id IN (${inList})`))) { if (!asg.has(r.task_id)) asg.set(r.task_id, []); asg.get(r.task_id).push(r.user_id); }
@@ -48,7 +57,7 @@ route('GET', '/api/projects/:id', async (ctx) => {
   const cmt = new Map((await all(`SELECT task_id, COUNT(*)::int AS n FROM comments WHERE deleted=0 AND task_id IN (${inList}) GROUP BY task_id`)).map((r) => [r.task_id, r.n]));
   c.tasks.forEach((t) => { t.assignees = asg.get(t.id) || []; t.checklist = chk.get(t.id) ? { total: chk.get(t.id).total, done: chk.get(t.id).done || 0 } : null; t.comment_count = cmt.get(t.id) || 0; t.recurrence = json(t.recurrence, null); });
   const perms = (await permissionsFor(ctx.user, p));
-  return { ...c, client, members, ...perms, excel_template: tpl, custom_fields: (await fieldsFor(p.id)), client_view: clientView(p) };
+  return { ...c, client, members: only ? [] : members, ...perms, excel_template: only ? null : tpl, custom_fields: (await fieldsFor(p.id)), client_view: clientView(p) };
 });
 const projectFields = async (b, cur = {}) => {
   const m = { ...cur, ...b }; if (!(await get('SELECT 1 FROM clients WHERE id=?', Number(m.client_id)))) throw bad('Client is required');
@@ -74,7 +83,9 @@ route('PATCH', '/api/projects/:id', async (ctx) => {
   if (ctx.body.pm_id !== undefined && ctx.user.role !== 'super_admin' && Number(ctx.body.pm_id) !== p.pm_id) throw forbidden('Only a Super Admin can reassign the project manager');
   const f = (await projectFields(ctx.body, p));
   (await run(`UPDATE projects SET client_id=?,pm_id=?,name=?,description=?,kickoff_date=?,expected_completion=?,status_id=?,calendar_id=?,note=?,status_date=?,contact_name=?,contact_email=?,contact_phone=? WHERE id=?`, f.client_id, f.pm_id, f.name, f.description, f.kickoff_date, f.expected_completion, f.status_id, f.calendar_id, f.note, f.status_date, f.contact_name, f.contact_email, f.contact_phone, p.id));
-  if (ctx.body.members) (await tx(async () => { (await run('DELETE FROM project_members WHERE project_id=?', p.id)); for (const u of ctx.body.members) await run('INSERT INTO project_members(project_id,user_id) VALUES(?,?) ON CONFLICT DO NOTHING', p.id, Number(u)); }));
+  if (ctx.body.members) (await tx(async () => { (await run('DELETE FROM project_members WHERE project_id=?', p.id));
+    for (const m of ctx.body.members) { const uid = Number(typeof m === 'object' ? m.user_id : m); const u = await get('SELECT id, role FROM users WHERE id=?', uid); if (!u) continue;
+      await run('INSERT INTO project_members(project_id,user_id,access) VALUES(?,?,?) ON CONFLICT (project_id,user_id) DO UPDATE SET access=EXCLUDED.access', p.id, uid, capAccess(u.role, typeof m === 'object' ? m.access : null)); } }));
   return { ok: true };
 });
 route('POST', '/api/projects/:id/archive', async (ctx) => { const p = (await loadProject(ctx, ctx.params.id, { edit: true })); (await run('UPDATE projects SET archived=? WHERE id=?', ctx.body.archived === false ? 0 : 1, p.id)); return { ok: true }; });
@@ -198,7 +209,10 @@ async function taskFields(b, cur, cal, pid) {
 const insTask = async (pid, phid, t, order, parentId = null) => (await run(`INSERT INTO tasks(project_id,phase_id,kind,name,description,sort_order,planned_start,planned_end,duration,actual_start,actual_end,actual_progress,weight,status_id,owner_id,owner_name,responsible_party,client_visible,parent_id,department_id,custom,type_id,recurrence) VALUES(?,?,'task',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   pid, phid, t.name, t.description, order, t.planned_start, t.planned_end, t.duration, t.actual_start, t.actual_end, t.actual_progress, t.weight, t.status_id, t.owner_id, t.owner_name, t.responsible_party, t.client_visible, parentId, t.department_id ?? null, t.custom ?? '{}', t.type_id ?? null, t.recurrence ?? null)).id;
 route('POST', '/api/projects/:id/tasks', async (ctx) => {
-  const p = (await loadProject(ctx, ctx.params.id, { work: true })); const cal = (await calendarOf(p)); const par = (await parentRef(p.id, ctx.body.parent_id));
+  const p = (await loadProject(ctx, ctx.params.id, { assignedOk: true }));
+  if (await isAssignedOnly(ctx.user, p)) { if (!ctx.body.parent_id || !(await taskAccess(ctx.user, p, ctx.body.parent_id, 'edit'))) throw forbidden('You can add subtasks only to tasks assigned to you'); }
+  else if (!(await canWork(ctx.user, p))) throw forbidden('You can view this project but not change its tasks');
+  const cal = (await calendarOf(p)); const par = (await parentRef(p.id, ctx.body.parent_id));
   const ph = (await get('SELECT * FROM phases WHERE id=? AND project_id=?', par ? par.phase_id : Number(ctx.body.phase_id), p.id)); if (!ph) throw bad('Phase not found in this project');
   const b = { ...ctx.body }; if (!b.planned_start && !b.planned_end) { const pt = par ? (await get('SELECT planned_start FROM tasks WHERE id=?', par.id)) : null; b.planned_start = pt?.planned_start || (await nextStartFor(p.id, cal)); b.duration = b.duration || (par ? 1 : 5); }
   const t = (await taskFields(b, {}, cal, p.id)); const max = (await get('SELECT COALESCE(MAX(sort_order),0) m FROM tasks WHERE phase_id=? AND parent_id IS NOT DISTINCT FROM ?', ph.id, par?.id ?? null)).m;
@@ -209,7 +223,7 @@ route('POST', '/api/projects/:id/tasks', async (ctx) => {
   }));
 });
 route('PATCH', '/api/tasks/:id', async (ctx) => {
-  const { t: cur, p } = (await taskProject(ctx, ctx.params.id, 'work')); const cal = (await calendarOf(p)); const t = (await taskFields(ctx.body, cur, cal, p.id));
+  const { t: cur, p } = (await taskProject(ctx, ctx.params.id, 'own')); if ((await isAssignedOnly(ctx.user, p)) && ((ctx.body.phase_id !== undefined && Number(ctx.body.phase_id) !== cur.phase_id) || (ctx.body.parent_id !== undefined && (Number(ctx.body.parent_id) || null) !== cur.parent_id))) throw forbidden('Ask the project manager to move tasks'); const cal = (await calendarOf(p)); const t = (await taskFields(ctx.body, cur, cal, p.id));
   if (ctx.body.type_id === undefined) t.type_id = cur.type_id; const asgBefore = (await assigneesOf(cur.id));
   let parentId = cur.parent_id; let phaseId = cur.phase_id;
   if (ctx.body.parent_id !== undefined) { const par = (await parentRef(p.id, ctx.body.parent_id, cur.id)); parentId = par?.id ?? null; if (par) phaseId = par.phase_id; }
@@ -227,7 +241,7 @@ route('PATCH', '/api/tasks/:id', async (ctx) => {
 });
 async function movePhaseOfSubtree(rootId, phaseId) { let ids = [rootId]; for (let i = 0; ids.length && i < 50; i++) { const kids = (await all(`SELECT id FROM tasks WHERE parent_id IN (${ids.map(() => '?').join(',')})`, ...ids)).map((r) => r.id); if (kids.length) (await run(`UPDATE tasks SET phase_id=? WHERE id IN (${kids.map(() => '?').join(',')})`, phaseId, ...kids)); ids = kids; } }
 route('PATCH', '/api/tasks/:id/custom', async (ctx) => { // inline edit of one custom field value from the task list
-  const { t, p } = (await taskProject(ctx, ctx.params.id, 'work')); const fid = String(Number(ctx.body.field_id)); const cur = json(t.custom, {});
+  const { t, p } = (await taskProject(ctx, ctx.params.id, 'own')); const fid = String(Number(ctx.body.field_id)); const cur = json(t.custom, {});
   const next = (await cleanCustom(p.id, { ...cur, [fid]: ctx.body.value })); (await run('UPDATE tasks SET custom=? WHERE id=?', JSON.stringify(next), t.id)); return { ok: true, value: next[fid] ?? null };
 });
 route('DELETE', '/api/tasks/:id', async (ctx) => { const { t } = (await taskProject(ctx, ctx.params.id, true)); (await logActivity(ctx.user, { project_id: t.project_id, entity: 'task', entity_id: t.id, entity_name: t.name, action: 'deleted' })); (await run('DELETE FROM tasks WHERE id=?', t.id)); (await syncProjectDates(t.project_id)); return { ok: true }; });

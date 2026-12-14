@@ -191,6 +191,13 @@ ALTER TABLE projects ADD COLUMN IF NOT EXISTS client_progress DOUBLE PRECISION;
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS pub_progress DOUBLE PRECISION;
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS pub_progress_at TEXT;
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS client_visible INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE project_members ADD COLUMN IF NOT EXISTS access TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS invite_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS invite_expires TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by INTEGER;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_at TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_users_invite ON users(invite_hash) WHERE invite_hash IS NOT NULL;
 CREATE TABLE IF NOT EXISTS jobs(id SERIAL PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', run_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
   attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, dedupe TEXT UNIQUE, created_at TEXT DEFAULT ${NOW}, finished_at TEXT);
 CREATE INDEX IF NOT EXISTS ix_jobs_due ON jobs(state, run_at);
@@ -203,7 +210,7 @@ CREATE INDEX IF NOT EXISTS ix_client_items_project ON client_items(project_id, s
 CREATE INDEX IF NOT EXISTS ix_client_updates_project ON client_updates(project_id, state);
 CREATE INDEX IF NOT EXISTS ix_date_history ON date_history(entity, entity_id, id);
 `;
-const SCHEMA_VERSION = '4';
+const SCHEMA_VERSION = '5';
 export const DEFAULT_TASK_TYPES = [['Task', '#8B5CF6'], ['Feature', '#22C55E'], ['Bug', '#EF4444'], ['Design', '#EC4899'], ['Content', '#F59E0B'], ['Meeting', '#60A5FA'], ['Review', '#14B8A6']];
 export const DEFAULT_DEPARTMENTS = ['Account Management', 'UI/UX Design', 'Frontend Development', 'Backend Development', 'Mobile Development', 'Quality Assurance', 'Media Production', 'Business Development'];
 /** What a client sees for a project unless the PM changes it (Client portal tab). Owners, internal notes and weights are never shown. */

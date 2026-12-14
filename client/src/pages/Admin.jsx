@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useApp, useLoad, Modal, Field, Empty, Icon, act, fmt, fmtDT, toast, initials, HEALTH } from '../ui.jsx';
 import { get, post, patch, put, del, upload } from '../api.js';
 import { CustomFieldsManager } from './ProjectDetail.jsx';
+import { InviteModal, InviteLink } from './People.jsx';
 
 const ROLES = { super_admin: ['Super Admin', 'Full access, users and settings; approves client updates'], project_manager: ['Project Manager', 'Manages assigned projects; sees all projects. Can be given the right to approve client updates'],
   team_member: ['Team Member', 'Works on tasks in projects they are added to or assigned in: edit tasks, checklists, comments, messages'], internal_viewer: ['Internal Viewer', 'Read-only access to projects they are added to (finalized minutes only)'],
@@ -9,20 +10,24 @@ const ROLES = { super_admin: ['Super Admin', 'Full access, users and settings; a
 
 // ---------------- Users ----------------
 export function Users() {
-  const { user, reloadLists } = useApp(); const d = useLoad(() => get('/api/users'), []); const [m, setM] = useState(null); const [q, setQ] = useState('');
+  const { user, reloadLists } = useApp(); const d = useLoad(() => get('/api/users'), []); const [m, setM] = useState(null); const [q, setQ] = useState(''); const [inv, setInv] = useState(false); const [link, setLink] = useState(null);
   const rows = (d.data || []).filter((u) => !q || `${u.name} ${u.email}`.toLowerCase().includes(q.toLowerCase()));
   return <div className="page">
-    <div className="page-head"><div><h1>User Management</h1><p>Internal accounts and roles. Clients never get accounts — they use secure read-only project links.</p></div><button className="btn primary right" onClick={() => setM({})}><Icon n="plus" s={16} /> New user</button></div>
+    <div className="page-head"><div><h1>User Management</h1><p>Internal accounts and roles. Invite people by link so they choose their own password. Clients never get accounts — they use secure read-only project links.</p></div>
+      <div className="row right"><button className="btn" onClick={() => setM({})}><Icon n="plus" s={16} /> Add with password</button><button className="btn primary" onClick={() => setInv(true)}><Icon n="send" s={16} /> Invite user</button></div></div>
     <div className="grid g5" style={{ marginBottom: 16 }}>{Object.entries(ROLES).map(([k, [l, desc]]) => <div key={k} className="card card-b"><div className="row"><b>{l}</b><span className="chip plain right" style={{ '--c': 'var(--accent)' }}>{(d.data || []).filter((u) => u.role === k && u.active).length}</span></div><div className="small muted" style={{ marginTop: 4 }}>{desc}</div></div>)}</div>
     <div className="filters"><input type="search" placeholder="Search name or email…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search users" /></div>
     <div className="card scroll-x"><table className="t"><thead><tr><th>User</th><th>Role</th><th>Status</th><th /></tr></thead><tbody>
       {rows.map((u) => <tr key={u.id} className="hover" onClick={() => setM(u)}><td><div className="row"><span className="avatar" style={{ width: 30, height: 30, fontSize: 12, opacity: u.active ? 1 : 0.4 }}>{initials(u.name)}</span><div><b>{u.name}</b>{u.id === user.id && <span className="small muted"> (you)</span>}<div className="small muted">{u.email}</div></div></div></td>
-        <td>{ROLES[u.role]?.[0]}{u.role === 'project_manager' && u.can_approve && <span className="chip plain" style={{ '--c': 'var(--green)', marginLeft: 6 }}>Approver</span>}</td><td><span className="chip" style={{ '--c': u.active ? 'var(--green)' : 'var(--grey)' }}>{u.active ? 'Active' : 'Deactivated'}</span></td><td><button className="btn sm">Edit</button></td></tr>)}
+        <td>{ROLES[u.role]?.[0]}{u.role === 'project_manager' && u.can_approve && <span className="chip plain" style={{ '--c': 'var(--green)', marginLeft: 6 }}>Approver</span>}</td><td>{!u.active ? <span className="chip" style={{ '--c': 'var(--grey)' }}>Deactivated</span> : u.pending ? <span className="chip" style={{ '--c': 'var(--amber)' }} title={u.invite_expires ? `Link valid until ${fmtDT(u.invite_expires)}` : 'Link expired or revoked'}>Invited{u.invite_expires && u.invite_expires < new Date().toISOString() ? ' · link expired' : ''}</span> : <span className="chip" style={{ '--c': 'var(--green)' }}>Active</span>}</td>
+        <td className="nowrap">{u.pending && u.active && <button className="btn sm" onClick={async (e) => { e.stopPropagation(); const r = await act(() => post(`/api/users/${u.id}/invite`)); if (r) { setLink({ r, u }); d.reload(); } }}>New link</button>} <button className="btn sm">Edit</button></td></tr>)}
     </tbody></table>{d.data && !rows.length && <Empty>No users found.</Empty>}</div>
-    {m && <UserForm u={m} self={m.id === user.id} onClose={() => setM(null)} onSaved={() => { d.reload(); reloadLists(); }} />}
+    {m && <UserForm u={m} self={m.id === user.id} onClose={() => setM(null)} onSaved={() => { d.reload(); reloadLists(); }} onLink={(r) => { setM(null); setLink({ r, u: m }); d.reload(); }} />}
+    {inv && <InviteModal onClose={() => setInv(false)} onDone={() => d.reload()} />}
+    {link && <InviteLink r={link.r} email={link.u.email} name={link.u.name} onClose={() => setLink(null)} />}
   </div>;
 }
-function UserForm({ u, self, onClose, onSaved }) {
+function UserForm({ u, self, onClose, onSaved, onLink }) {
   const { departments } = useApp();
   const isNew = !u.id; const [f, setF] = useState({ name: u.name || '', email: u.email || '', role: u.role || 'project_manager', active: u.active ?? true, password: '', department_id: u.department_id || '', can_approve: !!u.can_approve && u.role !== 'super_admin' }); const s = (k) => (e) => setF({ ...f, [k]: e.target.value });
   const save = async () => { const body = isNew ? { ...f, department_id: f.department_id || null } : { name: f.name, role: f.role, active: f.active, department_id: f.department_id || null, can_approve: f.can_approve, ...(f.password ? { password: f.password } : {}) }; const r = await act(() => (isNew ? post('/api/users', body) : patch(`/api/users/${u.id}`, body)), isNew ? 'User created' : 'User updated'); if (r) { onSaved(); onClose(); } };
@@ -32,6 +37,7 @@ function UserForm({ u, self, onClose, onSaved }) {
       <Field label="Role"><div className="col gap-s">{Object.entries(ROLES).map(([k, [l, desc]]) => <label key={k} className="panel" style={{ display: 'flex', gap: 10, padding: 10, cursor: self ? 'not-allowed' : 'pointer', borderColor: f.role === k ? 'var(--accent)' : undefined }}><input type="radio" name="role" checked={f.role === k} disabled={self && k !== 'super_admin'} onChange={() => setF({ ...f, role: k })} /><div><b style={{ color: 'var(--text)' }}>{l}</b><div className="small muted" style={{ fontWeight: 400 }}>{desc}</div></div></label>)}</div></Field>
       {f.role === 'project_manager' && <label className="check"><input type="checkbox" checked={f.can_approve} onChange={(e) => setF({ ...f, can_approve: e.target.checked })} /> Can approve and publish client updates (including their own)</label>}
       <Field label={isNew ? 'Initial password' : 'Reset password'} hint={isNew ? 'At least 10 characters — share it securely; the user can change it from their menu' : 'Leave empty to keep the current password'}><input type="password" value={f.password} onChange={s('password')} autoComplete="new-password" /></Field>
+      {!isNew && !self && f.active && <div className="row small"><span className="muted">{u.pending ? 'Has not joined yet.' : 'Forgot their password?'}</span><button type="button" className="btn sm" onClick={async () => { const r = await act(() => post(`/api/users/${u.id}/invite`)); if (r) onLink(r); }}>{u.pending ? 'New invitation link' : 'Create a password-reset link'}</button></div>}
       {!isNew && <label className="check"><input type="checkbox" checked={f.active} disabled={self} onChange={(e) => setF({ ...f, active: e.target.checked })} /> Account active {self && <span className="small muted">(you cannot deactivate yourself)</span>}</label>}</div></Modal>;
 }
 

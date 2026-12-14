@@ -59,7 +59,7 @@ export default function Dashboard() {
             {recent.map((p) => <tr key={p.project_id} className="hover" onClick={() => go(`/projects/${p.project_id}`)}><td><NameLink to={href.project(p.project_id)}><b>{p.project}</b></NameLink></td><td className="soft"><NameLink to={href.client(p.client_id)}>{p.client}</NameLink></td><td style={{ minWidth: 130 }}><Progress actual={p.actual_progress} health={p.health} /></td><td><HealthChip h={p.health} /></td><td className="nowrap small">{fmt(p.planned_end)}</td></tr>)}
           </tbody></table>{d.data && !rows.length && <Empty>No projects match these filters.</Empty>}</div></div>
         <div className="card"><div className="card-h"><span className="ic"><Icon n="bolt" s={16} /></span><h2>Quick Access</h2></div><div className="card-b quick">
-          <a href="#/notes"><Icon n="notes" s={22} />My Notes &amp; To-Dos</a><a href="#/meetings"><Icon n="mom" s={22} />Meeting Minutes</a><a href="#/reports"><Icon n="reports" s={22} />Reports</a><a href="#/gantt"><Icon n="gantt" s={22} />Gantt Chart</a><a href="#/inbox"><Icon n="inbox" s={22} />Inbox</a><a href="#/messages"><Icon n="msg" s={22} />Messages</a></div></div>
+          <a href="#/my-tasks"><Icon n="checkSquare" s={22} />My Tasks</a><a href="#/notes"><Icon n="notes" s={22} />My Notes &amp; To-Dos</a><a href="#/meetings"><Icon n="mom" s={22} />Meeting Minutes</a><a href="#/reports"><Icon n="reports" s={22} />Reports</a><a href="#/gantt"><Icon n="gantt" s={22} />Gantt Chart</a><a href="#/inbox"><Icon n="inbox" s={22} />Inbox</a><a href="#/messages"><Icon n="msg" s={22} />Messages</a></div></div>
         {isApprover ? <Approvals /> : <MyNotes />}
       </div>
       <div className="grid dash-c" style={{ marginBottom: 16 }}>

@@ -2,7 +2,8 @@
 // task types, and the background-job endpoints.
 import { route, bad, forbidden, notFound, HttpError } from '../lib/http.js';
 import { all, get, run, json, filterAsync } from '../lib/db.js';
-import { loadProject, canView, canComment, requireRole, isAdmin } from '../lib/service.js';
+import { loadProject, canView, canComment, requireRole, isAdmin, taskAccess, computeProject, isRestricted } from '../lib/service.js';
+import { forbidden as forbid } from '../lib/http.js';
 import { logActivity, notify, parseMentions, taskPeople, activityOut } from '../lib/activity.js';
 import { runDueJobs, tick, onJob, jobStats } from '../lib/jobs.js';
 import { today, addDays } from '../lib/schedule.js';
@@ -10,7 +11,10 @@ import { storageInfo, presignUpload } from '../lib/storage.js';
 
 const str = (v, max = 500) => (v == null || v === '' ? null : String(v).trim().slice(0, max));
 const req = (v, l) => { if (v == null || String(v).trim() === '') throw bad(`${l} is required`); return String(v).trim(); };
-const taskOf = async (ctx, level = {}) => { const t = await get('SELECT * FROM tasks WHERE id=?', Number(ctx.params.id)); if (!t) throw notFound('Task not found'); return { t, p: await loadProject(ctx, t.project_id, level) }; };
+// Task-level access: assigned-only members reach just their own tasks (see service.js accessOf / taskAccess).
+const LVL = (level) => (level.work ? 'edit' : level.comment ? 'comment' : 'view');
+async function taskGate(ctx, t, level) { const p = await loadProject(ctx, t.project_id, { assignedOk: true }); if (!(await taskAccess(ctx.user, p, t.id, LVL(level)))) throw forbid(LVL(level) === 'view' ? 'You cannot see this task' : LVL(level) === 'comment' ? 'You can view this task but not comment on it' : 'You can view this task but not change it'); return p; }
+const taskOf = async (ctx, level = {}) => { const t = await get('SELECT * FROM tasks WHERE id=?', Number(ctx.params.id)); if (!t) throw notFound('Task not found'); return { t, p: await taskGate(ctx, t, level) }; };
 const taskHref = (pid, tid) => `#/projects/${pid}/structure?task=${tid}`;
 
 // ---------- task extras (drawer): comments, checklist, activity ----------
@@ -35,7 +39,7 @@ route('POST', '/api/tasks/:id/comments', async (ctx) => {
   await notify(followers, { kind: 'comment', title: `${ctx.user.name} commented on “${t.name}”`, body: plain.slice(0, 300), href: `${taskHref(p.id, t.id)}&tab=comments`, project_id: p.id }, ctx.user);
   return { id };
 });
-const commentOf = async (ctx) => { const c = await get('SELECT * FROM comments WHERE id=?', Number(ctx.params.id)); if (!c) throw notFound('Comment not found'); const p = await loadProject(ctx, c.project_id, { comment: true }); if (c.user_id !== ctx.user.id && !isAdmin(ctx.user)) throw forbidden('You can only change your own comments'); return { c, p }; };
+const commentOf = async (ctx) => { const c = await get('SELECT * FROM comments WHERE id=?', Number(ctx.params.id)); if (!c) throw notFound('Comment not found'); const p = c.task_id ? await taskGate(ctx, { id: c.task_id, project_id: c.project_id }, { comment: true }) : await loadProject(ctx, c.project_id, { comment: true }); if (c.user_id !== ctx.user.id && !isAdmin(ctx.user)) throw forbidden('You can only change your own comments'); return { c, p }; };
 route('PATCH', '/api/comments/:id', async (ctx) => { const { c } = await commentOf(ctx); if (c.deleted) throw bad('Deleted comments cannot be edited'); await run('UPDATE comments SET body=?, edited_at=? WHERE id=?', req(ctx.body.body, 'Comment').slice(0, 5000), new Date().toISOString(), c.id); return { ok: true }; });
 route('DELETE', '/api/comments/:id', async (ctx) => { const { c } = await commentOf(ctx); await run("UPDATE comments SET deleted=1, body='' WHERE id=?", c.id); return { ok: true }; });
 
@@ -47,7 +51,7 @@ route('POST', '/api/tasks/:id/checklist', async (ctx) => {
   await logActivity(ctx.user, { project_id: p.id, task_id: t.id, entity: 'task', entity_id: t.id, entity_name: t.name, action: 'checklist', detail: { added: added.length } });
   return { ids: added };
 });
-const itemOf = async (ctx) => { const c = await get('SELECT * FROM checklist_items WHERE id=?', Number(ctx.params.id)); if (!c) throw notFound('Checklist item not found'); const t = await get('SELECT * FROM tasks WHERE id=?', c.task_id); const p = await loadProject(ctx, t.project_id, { work: true }); return { c, t, p }; };
+const itemOf = async (ctx) => { const c = await get('SELECT * FROM checklist_items WHERE id=?', Number(ctx.params.id)); if (!c) throw notFound('Checklist item not found'); const t = await get('SELECT * FROM tasks WHERE id=?', c.task_id); const p = await taskGate(ctx, t, { work: true }); return { c, t, p }; };
 route('PATCH', '/api/checklist/:id', async (ctx) => {
   const { c, t, p } = await itemOf(ctx); const b = ctx.body; const done = b.done === undefined ? c.done : b.done ? 1 : 0;
   await run('UPDATE checklist_items SET text=?, done=?, assignee_id=? WHERE id=?', b.text !== undefined ? req(b.text, 'Checklist item').slice(0, 300) : c.text, done, b.assignee_id !== undefined ? (b.assignee_id ? Number(b.assignee_id) : null) : c.assignee_id, c.id);
@@ -170,4 +174,30 @@ onJob('daily', async ({ day }) => {
   for (const it of await all("SELECT i.id, i.name, i.project_id, i.agreed_date, p.pm_id FROM client_items i JOIN projects p ON p.id=i.project_id WHERE i.kind<>'request' AND i.status<>'completed' AND i.agreed_date BETWEEN ? AND ?", d, soon))
     if (it.pm_id) await notify([it.pm_id], { kind: 'client_date', title: `Client date on ${it.agreed_date}: ${it.name}`, href: `#/projects/${it.project_id}/milestones`, project_id: it.project_id });
   await run("DELETE FROM jobs WHERE state IN ('done','cancelled') AND finished_at < ?", new Date(Date.now() - 14 * 864e5).toISOString()); // keep two weeks of job history
+});
+
+// ---------- My Tasks: everything assigned to a person, across projects ----------
+// Anyone sees their own. Super Admins and PMs can open another person's list (only projects the viewer can see are included).
+route('GET', '/api/my-tasks', async (ctx) => {
+  const uid = ctx.query.user_id ? Number(ctx.query.user_id) : ctx.user.id;
+  if (uid !== ctx.user.id && isRestricted(ctx.user)) throw forbidden('You can only see your own tasks');
+  const person = await get('SELECT id, name, role FROM users WHERE id=?', uid); if (!person) throw notFound('Person not found');
+  const rows = await all(`SELECT DISTINCT t.id, t.project_id FROM tasks t JOIN task_assignees a ON a.task_id=t.id JOIN projects p ON p.id=t.project_id
+    WHERE a.user_id=? AND p.archived=0 AND p.is_template=0`, uid);
+  const byProject = new Map(); for (const r of rows) { if (!byProject.has(r.project_id)) byProject.set(r.project_id, new Set()); byProject.get(r.project_id).add(r.id); }
+  const out = []; const types = new Map((await all('SELECT id, name, color FROM task_types')).map((x) => [x.id, x]));
+  for (const [pid, ids] of byProject) {
+    const p = await get('SELECT p.*, c.name AS client_name FROM projects p JOIN clients c ON c.id=p.client_id WHERE p.id=?', pid);
+    if (!(await canView(ctx.user, p))) continue;
+    const c = await computeProject(p); const phases = new Map(c.phases.map((ph) => [ph.id, ph]));
+    const list = c.tasks.filter((t) => ids.has(t.id)); const inList = list.map((t) => t.id).join(',') || '0';
+    const chk = new Map((await all(`SELECT task_id, COUNT(*)::int AS total, SUM(done)::int AS done FROM checklist_items WHERE task_id IN (${inList}) GROUP BY task_id`)).map((r) => [r.task_id, r]));
+    const cmt = new Map((await all(`SELECT task_id, COUNT(*)::int AS n FROM comments WHERE deleted=0 AND task_id IN (${inList}) GROUP BY task_id`)).map((r) => [r.task_id, r.n]));
+    const asg = new Map(); for (const r of await all(`SELECT a.task_id, u.id, u.name FROM task_assignees a JOIN users u ON u.id=a.user_id WHERE a.task_id IN (${inList})`)) { if (!asg.has(r.task_id)) asg.set(r.task_id, []); asg.get(r.task_id).push({ id: r.id, name: r.name }); }
+    const parents = new Map(c.tasks.map((t) => [t.id, t.name]));
+    for (const t of list) out.push({ id: t.id, name: t.name, project_id: p.id, project: p.name, client: p.client_name, phase_id: t.phase_id, phase: phases.get(t.phase_id)?.name || null, parent: t.parent_id ? parents.get(t.parent_id) : null,
+      status_id: t.status_id, category: t.category, planned_start: t.planned_start, planned_end: t.planned_end, actual_progress: t.actual_progress, health: t.health, overdue: t.overdue, priority: t.priority || null,
+      type: types.get(t.type_id) || null, department: t.department_name, recurring: !!t.recurrence, checklist: chk.get(t.id) ? { total: chk.get(t.id).total, done: chk.get(t.id).done || 0 } : null, comment_count: cmt.get(t.id) || 0, assignees: asg.get(t.id) || [] });
+  }
+  return { person, tasks: out.sort((a, b) => (a.planned_end || '9999').localeCompare(b.planned_end || '9999') || a.id - b.id) };
 });

@@ -7,27 +7,73 @@ import { json } from './db.js';
 export const isAdmin = (u) => u.role === 'super_admin';
 export const isMember = async (u, pid) => !!(await get('SELECT 1 FROM project_members WHERE project_id=? AND user_id=?', pid, u.id));
 // Roles: Super Admin and Project Managers see every project. Team members, internal viewers and guests see only projects they were
-// added to (team members also see projects where a task is assigned to them).
-//   edit    = change the project itself (structure, client view, client items, approvals) → admin, or the PM of / added to the project
-//   work    = create and change tasks, checklists, time, comments → edit, or a team member with access
-//   comment = add comments and messages → work, or a guest with access. Internal viewers are read-only.
+// added to, at the access level chosen for them on that project (ClickUp-style), or — team members — projects where a task is assigned to them.
+// Access levels per project member, lowest to highest:
+//   assigned = only the tasks assigned to them (and their subtasks); work on those (team member) or comment on them (guest)
+//   view     = the whole project, read-only
+//   comment  = the whole project, can comment on any task
+//   edit     = the whole project, can create and change any task, checklist and comment
+//   full     = manage the project like its PM (structure, members, client layer, approvals records)
+// The role caps the level: internal viewers are read-only (assigned/view); guests up to edit; team members and PMs up to full.
+export const ACCESS = ['assigned', 'view', 'comment', 'edit', 'full'];
+export const ROLE_MAX = { super_admin: 'full', project_manager: 'full', team_member: 'full', guest: 'edit', internal_viewer: 'view' };
+export const DEFAULT_ACCESS = { project_manager: 'full', team_member: 'edit', guest: 'comment', internal_viewer: 'view' };
+const rank = (a) => ACCESS.indexOf(a);
+export const capAccess = (role, a) => { const want = ACCESS.includes(a) ? a : DEFAULT_ACCESS[role] || 'view'; const max = ROLE_MAX[role] || 'view'; return rank(want) > rank(max) ? max : want; };
 export const RESTRICTED = ['team_member', 'internal_viewer', 'guest'];
 export const isRestricted = (u) => RESTRICTED.includes(u.role);
 export const isApprover = (u) => u.role === 'super_admin' || (u.role === 'project_manager' && !!u.can_approve);
 export async function isAssignedIn(u, pid) { return !!(await get('SELECT 1 FROM tasks t LEFT JOIN task_assignees a ON a.task_id=t.id WHERE t.project_id=? AND (t.owner_id=? OR a.user_id=?) LIMIT 1', pid, u.id, u.id)); }
-export async function canView(u, p) { if (!isRestricted(u)) return true; if (await isMember(u, p.id)) return true; return u.role === 'team_member' && (await isAssignedIn(u, p.id)); }
-export async function canEdit(u, p) { return isAdmin(u) || (u.role === 'project_manager' && (p.pm_id === u.id || (await isMember(u, p.id)))); }
-export async function canWork(u, p) { return (await canEdit(u, p)) || (u.role === 'team_member' && (await canView(u, p))); }
-export async function canComment(u, p) { return (await canWork(u, p)) || (u.role === 'guest' && (await canView(u, p))); }
-export async function loadProject(ctx, id, { edit = false, work = false, comment = false } = {}) {
+/** The signed-in user's access level on a project, or null when they cannot see it. Cached per request object. */
+export async function accessOf(u, p) {
+  if (!u || !p) return null; u._acc ||= new Map(); if (u._acc.has(p.id)) return u._acc.get(p.id);
+  let a = null;
+  if (isAdmin(u)) a = 'full';
+  else {
+    const m = await get('SELECT access FROM project_members WHERE project_id=? AND user_id=?', p.id, u.id);
+    if (u.role === 'project_manager') a = p.pm_id === u.id || m ? 'full' : 'view';
+    else if (m) a = capAccess(u.role, m.access);
+    else if (u.role !== 'internal_viewer' && (await isAssignedIn(u, p.id))) a = 'assigned';
+  }
+  u._acc.set(p.id, a); return a;
+}
+const atLeast = async (u, p, lvl) => { const a = await accessOf(u, p); return !!a && rank(a) >= rank(lvl); };
+export async function canView(u, p) { return !!(await accessOf(u, p)); }
+export async function canEdit(u, p) { return atLeast(u, p, 'full'); }
+export async function canWork(u, p) { return atLeast(u, p, 'edit'); }
+export async function canComment(u, p) { return atLeast(u, p, 'comment'); }
+export async function isAssignedOnly(u, p) { return (await accessOf(u, p)) === 'assigned'; }
+/** Task ids an assigned-only user may see: tasks assigned to (or owned by) them plus all their subtasks. null = every task. */
+export async function visibleTaskIds(u, p) {
+  if (!(await isAssignedOnly(u, p))) return null;
+  const rows = await all('SELECT id, parent_id, owner_id FROM tasks WHERE project_id=?', p.id);
+  const mine = new Set((await all('SELECT a.task_id FROM task_assignees a JOIN tasks t ON t.id=a.task_id WHERE t.project_id=? AND a.user_id=?', p.id, u.id)).map((r) => r.task_id));
+  rows.filter((t) => t.owner_id === u.id).forEach((t) => mine.add(t.id));
+  let grew = true; while (grew) { grew = false; for (const t of rows) if (t.parent_id && mine.has(t.parent_id) && !mine.has(t.id)) { mine.add(t.id); grew = true; } }
+  return mine;
+}
+/** Task-level check for assigned-only users: may they see / work on / comment on this task? */
+export async function taskAccess(u, p, taskId, level = 'view') {
+  const a = await accessOf(u, p); if (!a) return false;
+  if (a !== 'assigned') return rank(a) >= rank(level);
+  const ids = await visibleTaskIds(u, p); if (!ids.has(Number(taskId))) return false;
+  if (level === 'view') return true;
+  if (level === 'comment') return u.role !== 'internal_viewer';
+  if (level === 'edit') return u.role === 'team_member';
+  return false;
+}
+export async function loadProject(ctx, id, { edit = false, work = false, comment = false, assignedOk = false } = {}) {
   const p = (await get('SELECT * FROM projects WHERE id=?', Number(id)));
   if (!p || !(await canView(ctx.user, p))) throw notFound('Project not found');
+  if (!assignedOk && (await isAssignedOnly(ctx.user, p))) throw forbidden('You can see only the tasks assigned to you in this project');
   if (edit && !(await canEdit(ctx.user, p))) throw forbidden('You can only change projects assigned to you');
   if (work && !(await canWork(ctx.user, p))) throw forbidden('You can view this project but not change its tasks');
   if (comment && !(await canComment(ctx.user, p))) throw forbidden('You can view this project but not comment on it');
   return p;
 }
-export async function permissionsFor(u, p) { return { can_edit: await canEdit(u, p), can_work: await canWork(u, p), can_comment: await canComment(u, p), can_approve: isApprover(u) && (await canEdit(u, p)) }; }
+// For assigned-only members every task they receive is their own, so can_work / can_comment describe what they may do on those tasks.
+export async function permissionsFor(u, p) { const access = await accessOf(u, p); const own = access === 'assigned';
+  return { access, assigned_only: own, can_edit: await canEdit(u, p), can_work: own ? u.role === 'team_member' : await canWork(u, p), can_comment: own ? u.role !== 'internal_viewer' : await canComment(u, p), can_approve: isApprover(u) && (await canEdit(u, p)) }; }
 export const requireRole = (ctx, ...roles) => { if (!roles.includes(ctx.user.role)) throw forbidden('Insufficient permissions'); };
 export const calendarOf = async (p) => {
   const c = (p.calendar_id && (await get('SELECT * FROM calendars WHERE id=?', p.calendar_id))) || (await get('SELECT * FROM calendars WHERE is_default=1')) || {};
